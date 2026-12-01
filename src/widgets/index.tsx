@@ -145,12 +145,12 @@ async function onActivate(plugin: ReactRNPlugin) {
     dimensions: { height: 800, width: 1000 },
   });
 
-  // The ONLY command. Omnibar
+  // The ONLY command, named "Remwise: …" like the sibling plugins' ("Remzot: …", "Rem2Tex: …"). Omnibar
   // position is NOT controllable from the SDK (Command has no priority/order field) and is NOT
   // alphabetical — RemNote ranks commands by recency/frequency of use. quickCode 'rw' opens it directly.
   await plugin.app.registerCommand({
     id: 'sync-readwise',
-    name: 'Sync Readwise',
+    name: 'Remwise: Sync Readwise',
     quickCode: 'rw',
     action: async () => {
       // clickOutsideToClose = false: the popup closes only through its own ✕, which is disabled while an

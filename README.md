@@ -172,8 +172,8 @@ by that author.
 2. In Remnote, open the plugin's settings (**Settings → Plugin Settings**, the **Remwise** section) and
    paste it into **Readwise access token**. Optionally set **Tags to copy** — a comma-separated list of
    the tags you want imported.
-3. **Type `/` anywhere** and run **Sync Readwise** (or use the quick code `rw`) to open the popup →
-   **Get from Readwise** to preview, then **Apply changes** for the rows you tick.
+3. **Type `/` anywhere** and run **Remwise: Sync Readwise** (or use the quick code `rw`) to open the
+   popup → **Get from Readwise** to preview, then **Apply changes** for the rows you tick.
 
 > Remwise **checks your token as soon as the popup opens**, telling you if it's missing or invalid — so
 > nothing fails mid-fetch.

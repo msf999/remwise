@@ -65,8 +65,9 @@ as properties, with its highlights as bullets beneath it.
 
 ### Incremental Everything (optional)
 When enabled, source documents are enrolled in the
-[Incremental Everything](https://github.com/bjsi/incremental-everything) plugin (added to its queue, due
-today) — by default **once per document**, when Remwise sees you have finished it:
+[Incremental Everything](https://github.com/bjsi/incremental-everything) plugin, due today (they join its
+queue when it next starts, or at once with its **Refresh IncRem Cache** command) — by default **once per
+document**, when Remwise sees you have finished it:
 - **Sources from Readwise Reader** are enrolled when you have **archived** them in Reader: at their
   first sync if they are archived already, otherwise at the first sync after you archive them. The
   preview lists those under *Will make Incremental*, ticked; untick one to leave it out, and it is not
@@ -187,7 +188,7 @@ by that author.
 | **Apply highlight colors** | Off | On = each highlight's Readwise color (yellow / blue / pink / orange / green / purple) is applied as a Remnote highlight color. Off = highlights import as plain text. |
 | **Show each highlight's location** | Off | On = each NEW highlight ends with where it sits in its source: "p. 42" for a page, "loc. 1234" for a Kindle location, "12:34" for a podcast or video (sources that give no such place get nothing). Highlights already in Remnote are never edited, so they stay as they are. |
 | **Include Books / Articles / Tweets / Podcasts / Supplementals** | On (each) | Five toggles — include each Readwise category when syncing. Turn all five off and nothing syncs (the popup tells you so). *Supplementals* adds curated popular highlights to the **Supplements** section of the matching source, not a document of its own. |
-| **Make source docs Incremental** | Off | Enrol source documents into [Incremental Everything](https://github.com/bjsi/incremental-everything) (due today) — by default once per document, when it is first synced or (a Reader source you are still reading) when you archive it; see the next setting. A document you dismissed there is never enrolled again, and a *- Supplement* document never is. Requires that plugin running (otherwise nothing is enrolled, and the preview warns you). Reload Incremental Everything (or Remnote) after a sync for enrolled docs to enter the queue. |
+| **Make source docs Incremental** | Off | Enrol source documents into [Incremental Everything](https://github.com/bjsi/incremental-everything) (due today) — by default once per document, when it is first synced or (a Reader source you are still reading) when you archive it; see the next setting. A document you dismissed there is never enrolled again, and a *- Supplement* document never is. Requires that plugin running (otherwise nothing is enrolled, and the preview warns you). Enrolled docs join its queue when Incremental Everything next starts — or at once when you run its **Refresh IncRem Cache** command (recent versions; with an older one, reload it). |
 | **…Reader sources only once archived (done)** | On | On = each source is enrolled once: a Readwise Reader source when you have archived it there (at its first sync if it already is, else at the first sync after you archive it — listed under *Will make Incremental* in the preview); every other source, which has no "done" signal, at its first sync. A document taken out of Incremental Everything is not put back unless a sync sees it out of the Archive and you then archive it again, and a document synced while the option was off is enrolled only if a later sync sees it move into the Archive. Off = the original rule: every source when it is created, and again whenever it gains a new highlight. |
 
 > [!NOTE]

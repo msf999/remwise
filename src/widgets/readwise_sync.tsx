@@ -459,7 +459,10 @@ export const ReadwiseSync = () => {
             (ctx.incMode === 'readerWhenArchived'
               ? 'Refresh offers them again.'
               : 'each is enrolled when it next gains a highlight.')
-          : '');
+          : '') +
+        // Incremental Everything takes in a doc another plugin enrolled only when it next starts or on its own
+        // command (Remzot's live test, 2026-11-30), so say how to see them in its queue now.
+        (result.madeIncremental ? ` Run Incremental Everything's "Refresh IncRem Cache" (or reload it) to see them in its queue now.` : '');
       setStatus(msg);
       await plugin.app.toast(msg);
     } catch (err) {

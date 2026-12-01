@@ -79,9 +79,9 @@ async function onActivate(plugin: ReactRNPlugin) {
       'default (see the next setting) each source is enrolled once: when it is first synced, or — a ' +
       'source you are still reading in Readwise Reader — when you archive it there. Requires that plugin ' +
       'installed and running; otherwise nothing is enrolled, and the sync preview warns you. A document ' +
-      'you dismissed in Incremental Everything is never enrolled again. NOTE: Incremental Everything only ' +
-      'notices newly-enrolled docs after it rebuilds its cache — reload the Incremental Everything plugin ' +
-      '(or RemNote) after a sync for them to enter the queue.',
+      'you dismissed in Incremental Everything is never enrolled again. NOTE: Incremental Everything takes ' +
+      'newly-enrolled docs into its queue when it next starts — or at once when you run its "Refresh ' +
+      'IncRem Cache" command (recent versions; with an older one, reload it).',
     defaultValue: false,
   });
 

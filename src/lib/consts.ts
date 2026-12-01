@@ -47,14 +47,16 @@ export const categorySettingId = (c: Category): string => `readwise-cat-${c}`;
  * + slots; the SDK has no cross-plugin command API, so we replicate IE's `initIncrementalRem` tagging
  * directly (see `enrolIncremental` in sync.ts). These codes mirror IE's own consts (verified against
  * the IE source) — keep in sync if IE renames them. We write the SAME slots IE writes
- * (nextRepDate/originalIncDate/firstAdded = today's daily-doc ref; priority + rotation as a one-string
- * array; repHist = a `madeIncremental` marker), but NOT the same values IE would choose: IE takes its
+ * (nextRepDate/originalIncDate = today's daily-doc ref; the priority as a one-string array; repHist = a
+ * `madeIncremental` marker with IE's `interval` and `nextRepMs`; and, where the running IE registers
+ * them, firstAdded = today and the rotation), but NOT the same values IE would choose: IE takes its
  * default priority from its own settings and dates the first review today + its Initial Interval, and
  * a plugin cannot read another plugin's settings — so Remwise uses 10 (or an incremental parent's
  * priority) and today (review finding, 2026-11-24).
- * NOTE: IE only DETECTS a newly-tagged rem when it rebuilds its in-session cache, which happens on IE
- * plugin/app load — so after a sync that enrols docs, the IE plugin (or RemNote) must reload for them
- * to enter the queue (IE's live cache updates are internal and unreachable from another plugin).
+ * NOTE: IE's queue is the list it loads when it starts and on its "Refresh IncRem Cache" command; its
+ * change listener never adds a rem it doesn't already know (Remzot's live test, 2026-11-30). So a doc
+ * Remwise enrols joins the queue at IE's next start — or at once after that command, which the original
+ * IE has only since 2026-11-10 (upstream `adf960df`); with an older one, reloading IE is the way.
  */
 export const IE = {
   powerup: 'incremental',
@@ -62,9 +64,12 @@ export const IE = {
   nextRepDateSlot: 'nextRepDate',
   repHistSlot: 'repHist',
   originalIncDateSlot: 'originalIncDate',
+  /** "First Added" and "Rotation": registered ONLY by mo's fork (incremental-everything-mo), not by the
+   *  original IE, so `enrolIncremental` writes them only when the running IE registers them (`hasIeSlot`). */
   firstAddedSlot: 'firstAdded',
   rotationSlot: 'rotation',
-  /** Default priority IE assigns (0–100); used when no parent folder is tagged incremental. */
+  /** Default priority IE assigns (0–100); used when no parent folder is tagged incremental, or when the
+   *  tagged one's priority holds no number. */
   defaultPriority: 10,
   /** IE's default rotation value (the rotation slot holds this unless inherited from a parent). */
   defaultRotation: 'Default',

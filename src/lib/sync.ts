@@ -295,7 +295,8 @@ interface IncSetup {
   firstAdded: boolean;
   /** The Rotation to write, or undefined when the running IE registers no Rotation slot. */
   rotation: string | undefined;
-  /** Set once today's daily doc has failed twice this run: later enrolments ask once, without the wait. */
+  /** Set once today's daily doc has failed twice: later enrolments in the run ask once, without the wait,
+   *  until one of them gets it. */
   dailyDocMissed: boolean;
 }
 
@@ -1377,8 +1378,8 @@ async function hasIeSlot(plugin: RNPlugin, slot: string): Promise<boolean> {
 
 /** Today's daily document as a reference — IE's dates point at it. Asked twice, 250 ms apart: RemNote
  *  makes a missing daily doc on the first ask, and IE's own init notes that two asks at once can leave
- *  one answered with nothing (`initIncrementalRem`). `retry` false asks once: for the rest of a run in
- *  which it has already failed twice, where every enrolment used to pay the wait and then fail anyway
+ *  one answered with nothing (`initIncrementalRem`). `retry` false asks once: after it has failed twice
+ *  in a run, until an ask succeeds again — otherwise every enrolment paid the wait and then failed anyway
  *  (review finding 6, 2026-12-01). */
 async function todayDocRef(plugin: RNPlugin, retry = true): Promise<RichTextInterface | undefined> {
   for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
@@ -1457,29 +1458,6 @@ async function incrementalBlocker(rem: PluginRem): Promise<'incremental' | 'dism
   }
 }
 
-/** The pause before the priority is read back a second time (`priorityReadsBack`). */
-const PRIORITY_READBACK_RETRY_MS = 300;
-
-/**
- * Whether a doc's IE Priority reads back as a value, read the way IE itself reads it: as rich text
- * (`getIncrementalRemFromRem`), asked twice, `PRIORITY_READBACK_RETRY_MS` apart, before concluding it
- * isn't there. IE's own comments warn that a read straight after a write can be stale, and that
- * `getPowerupProperty` can answer nothing while the value sits on the Rem (review finding 1, 2026-12-01).
- * `unreadable` is set when a read throws: that proves nothing either way, and the enrolment stands.
- */
-async function priorityReadsBack(plugin: RNPlugin, rem: PluginRem): Promise<{ ok: boolean; unreadable?: string }> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt) await new Promise<void>((r) => setTimeout(r, PRIORITY_READBACK_RETRY_MS));
-    try {
-      const rt = await rem.getPowerupPropertyAsRichText(IE.powerup, IE.prioritySlot);
-      if (rt && rt.length && (await plugin.richText.toString(rt)).trim()) return { ok: true };
-    } catch (err) {
-      return { ok: true, unreadable: errMsg(err) };
-    }
-  }
-  return { ok: false };
-}
-
 /**
  * Enrol ONE doc in Incremental Everything. Returns true when it was enrolled, false when it needs no
  * enrolment (already incremental, or dismissed in IE — never re-enrolled, see `IE.dismissedPowerup`).
@@ -1506,13 +1484,21 @@ async function enrolIncremental(plugin: RNPlugin, rem: PluginRem, ctx: SyncConte
   // 2026-11-24): `incrementalBlocker` reads the bare powerup as "already incremental", so a doc left
   // half-enrolled was never offered again — and without a daily doc it got no dates at all, a rem IE's
   // own init refuses to make. Remzot v0.6.2 (`2c3cc02`) added the rest, ported 2026-12-01: the marker's
-  // two fields, the read-back, two asks for the daily doc, and First Added / Rotation outside the undo.
+  // two fields, two asks for the daily doc, and First Added / Rotation outside the undo.
   //
-  // The history marker is the LAST core write, after the read-back (review finding 2, 2026-12-01): IE's
-  // change listener reads the history straight off a rem it doesn't know yet, and a powerup that is then
-  // gone, with a history on the rem, is taken for the user removing it by hand — IE DISMISSES the doc
-  // (`transferToDismissed`), and Remwise never offers a dismissed doc again. Without a marker, an undo
-  // leaves IE nothing to record a dismissal with. (The port first wrote it before the read-back.)
+  // Before the history marker, the `incremental` powerup itself must have STUCK: RemNote drops writes for
+  // a powerup no running plugin registers without a word (Remzot's live test, 2026-11-30), so IE stopping
+  // mid-apply would otherwise leave a doc counted as enrolled — and an `mi:` row would use its move up —
+  // with nothing on it. This replaced Remzot's read-back of the PRIORITY after a second review
+  // (2026-12-01): a stale or empty read undid enrolments IE would have accepted (IE takes a missing
+  // priority from the history entry), and every undo is a chance for IE to dismiss the doc.
+  //
+  // The history marker is the LAST core write (review finding 2, 2026-12-01): IE's change listener reads
+  // the history straight off a rem it doesn't know yet, and a powerup that is then gone, with a history on
+  // the rem, is taken for the user removing it by hand — IE DISMISSES the doc (`transferToDismissed`; the
+  // suite's L12 shows it happen), and Remwise never offers a dismissed doc again. So an undo leaves no
+  // history on the rem. Two narrow routes remain: IE's SESSION CACHE can still hold a history for a doc
+  // IE knew before, and a history write that lands but reports failure leaves one.
   const dateRef = await todayDocRef(plugin, !setup.dailyDocMissed);
   if (!dateRef) {
     setup.dailyDocMissed = true;
@@ -1524,12 +1510,14 @@ async function enrolIncremental(plugin: RNPlugin, rem: PluginRem, ctx: SyncConte
     await rem.setPowerupProperty(IE.powerup, IE.nextRepDateSlot, dateRef);
     await rem.setPowerupProperty(IE.powerup, IE.originalIncDateSlot, dateRef);
     await rem.setPowerupProperty(IE.powerup, IE.prioritySlot, [String(setup.priority)]);
-    // RemNote DROPS a write the running IE doesn't take without a word (Remzot's live test, 2026-11-30),
-    // so the priority must read back before the enrolment counts; nothing there, twice, means IE didn't
-    // take it, and it is undone below.
-    const back = await priorityReadsBack(plugin, rem);
-    if (!back.ok) throw new Error('the priority did not stick (it read back as nothing, twice)');
-    if (back.unreadable) log?.log('apply', `  the priority could not be read back to check it (${back.unreadable}); kept.`);
+    // A check that cannot be made proves nothing either way, and the enrolment stands.
+    let stuck = true;
+    try {
+      stuck = await rem.hasPowerup(IE.powerup);
+    } catch (err) {
+      log?.log('apply', `  could not check that the Incremental powerup stuck (${errMsg(err)}); kept.`);
+    }
+    if (!stuck) throw new Error('the Incremental powerup did not stick (is Incremental Everything still running?)');
     // The interval (0: the first review is today) and nextRepMs, the date IE falls back on when it can't
     // read the Next Rep Date reference — both in IE's own madeIncremental marker (fork and upstream).
     const now = Date.now();

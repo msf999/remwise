@@ -208,5 +208,42 @@ export const COLOR_MAP: Record<string, string> = {
   purple: 'Purple',
 };
 
+/**
+ * ZOTERO PAPERS (REMINDERS.md R-025, 2026-12-23). Zotwise uploads mo's Zotero papers to Reader with
+ * `#citekey=<percent-encoded citekey>` at the end of their link, and Remzot makes a page named exactly
+ * like the citekey under `Zotero/Items`. A paper's highlights go on that page, under a "Readwise
+ * Highlights" heading; nothing is created for it under `Readwise/`.
+ */
+export const PAPER = {
+  /** Where Remzot keeps the papers' pages. Looked in directly, and nowhere else: many papers also have a
+   *  document of the same name in Uploaded Files. */
+  root: 'Zotero',
+  items: 'Items',
+  /** The heading's text. An untagged heading that already has this name is used, not doubled. */
+  heading: 'Readwise Highlights',
+  /** Labels, so that Reader's summary and mo's note don't read as the paper's own words. */
+  summaryLabel: 'Summary: ',
+  noteLabel: 'Note: ',
+} as const;
+
+/**
+ * Powerup on that HEADING (not on the page, whose properties are Remzot's). Hidden slots only, so it adds
+ * nothing visible to the page. A powerup's slots can't be cleanly removed once shipped: think twice before
+ * adding one.
+ */
+export const PAPER_POWERUP = 'readwise-paper-highlights';
+export const PAPER_SLOTS = {
+  /** JSON array of the Readwise sources (`user_book_id`) copied under the heading. This, not the page's
+   *  name, is how a paper is found again: a citekey can change, and a paper uploaded twice is two sources. */
+  bookIds: 'bookIds',
+  /** The ledger, as on a source doc: a JSON array of what was copied: highlight ids, plus
+   *  `PAPER_SUMMARY_MARK` and one `paperNoteMark` per source. */
+  syncedHighlightIds: 'syncedHighlightIds',
+} as const;
+/** Ledger entry for the paper's summary. Copied once per PAGE: a second upload brings its own summary. */
+export const PAPER_SUMMARY_MARK = 'summary';
+/** Ledger entry for one source's whole-paper note. Copied once per SOURCE: each upload has its own note. */
+export const paperNoteMark = (bookId: number): string => `note:${bookId}`;
+
 /** Widget file name (matches src/widgets/readwise_sync.tsx). */
 export const SYNC_WIDGET = 'readwise_sync';

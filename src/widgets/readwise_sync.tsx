@@ -1,7 +1,8 @@
 import { renderWidget, usePlugin } from '@remnote/plugin-sdk';
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react';
-import { SETTINGS, type UpdatableField } from '../lib/consts';
+import { HIERARCHY, PAPER, SETTINGS, type UpdatableField } from '../lib/consts';
 import { SyncLog } from '../lib/log';
+import type { PaperEntry } from '../lib/papers';
 import {
   fetchExport,
   fetchReaderDocs,
@@ -98,6 +99,14 @@ const INC_REASON: Record<IncrementalReason, string> = {
   moved: 'moved to the Archive in Reader',
   first: 'not made Incremental at its first sync — retrying',
 };
+
+/** The tickable parts of a Zotero paper's row, in the order they stand on its page. */
+const paperParts = (e: PaperEntry): { id: string; text: string }[] => [
+  ...(e.summary ? [{ id: `${e.id}:summary`, text: PAPER.summaryLabel + e.summary }] : []),
+  ...e.notes.map((n) => ({ id: `${e.id}:note:${n.bookId}`, text: PAPER.noteLabel + n.text })),
+  ...e.highlights.map((h) => ({ id: `${e.id}:${h.id}`, text: h.text })),
+];
+const papersPage = `${PAPER.root}/${PAPER.items}`;
 
 /** Select-all state for a section header; omitted for a read-only section. */
 interface SelectAll {
@@ -314,6 +323,21 @@ export const ReadwiseSync = () => {
                 ' To enrol them, enable Incremental Everything, then press Refresh before applying.'
             : "Incremental Everything isn't running, so nothing will be made Incremental."
         );
+      if (p.papersHeldBack.count) {
+        const { count, tags: carried } = p.papersHeldBack;
+        warnings.push(
+          `${count} Zotero paper(s) have highlights that your tag filter leaves out. To copy them to the papers' pages, ` +
+            (carried.length
+              ? `add ${carried.slice(0, 3).map((t) => `“${t.toLowerCase()}”`).join(' or ')} to the tag filter in the plugin settings`
+              : 'give the papers one of the filter’s tags in Readwise') +
+            ', then press Refresh.'
+        );
+      }
+      if (p.paperLeftovers)
+        warnings.push(
+          `${p.paperLeftovers} unfinished piece(s) of an interrupted sync are directly under ${HIERARCHY.root}, meant for a ` +
+            "Zotero paper's page. Delete them by hand; what they hold is offered again below."
+        );
       if (warnings.length) setWarning(warnings.join(' '));
 
       // Default selection: everything actionable is ticked.
@@ -325,6 +349,7 @@ export const ReadwiseSync = () => {
       for (const m of p.toMergeSupplementDocs) sel.add(m.id);
       for (const d of p.toFoldLookupDuplicates) sel.add(d.id);
       for (const e of p.toMakeIncremental) sel.add(e.id);
+      for (const e of p.toAddPapers) for (const part of paperParts(e)) sel.add(part.id);
       setSelected(sel);
 
       const hlToAdd = p.toAddHighlights.reduce((n, g) => n + g.highlights.length, 0);
@@ -336,7 +361,11 @@ export const ReadwiseSync = () => {
         supToAdd +
         p.toMergeSupplementDocs.length +
         p.toFoldLookupDuplicates.length +
-        p.toMakeIncremental.length;
+        p.toMakeIncremental.length +
+        p.toAddPapers.length;
+      const waiting = p.papersWaiting.length
+        ? ` ${p.papersWaiting.length} paper${p.papersWaiting.length === 1 ? ' is' : 's are'} waiting for a page in ${papersPage}.`
+        : '';
       // The empty-plan message keys off WHY it's empty: nothing fetched / nothing matched the tag filter
       // within the included categories (naming both filters, since `matchingHighlights` only counts
       // category-included sources) / everything already copied — not just the raw fetch count.
@@ -349,14 +378,17 @@ export const ReadwiseSync = () => {
               `${p.toCreateSources.length} to create, ${p.toUpdateSources.length} source update(s), ${hlToAdd} highlight(s)` +
               `${supToAdd ? ` and ${supToAdd} supplement(s)` : ''} to add` +
               `${p.toMergeSupplementDocs.length ? `, ${p.toMergeSupplementDocs.length} supplement document(s) to fold in` : ''}` +
-              `${p.toMakeIncremental.length ? `, ${p.toMakeIncremental.length} source(s) to make Incremental` : ''}.`
+              `${p.toAddPapers.length ? `, ${p.toAddPapers.length} paper page(s) to add to` : ''}` +
+              `${p.toMakeIncremental.length ? `, ${p.toMakeIncremental.length} source(s) to make Incremental` : ''}.${waiting}`
           : p.fetchedSources === 0
             ? 'Readwise returned no sources for this account.'
             : p.matchingHighlights === 0
               ? tagList.length
                 ? `No highlight in the included categories carries the tag${tagList.length > 1 ? 's' : ''} ${tagList.join(', ')}${excluded} — try another tag, clear the filter to copy everything, or check the category settings.`
                 : `Readwise returned ${p.fetchedSources} sources, but none has highlights in the included categories${excluded}.`
-              : 'Everything is already in sync.'
+              : waiting
+                ? `Nothing to apply now.${waiting}`
+                : 'Everything is already in sync.'
       );
     } catch (err) {
       if (isAbortError(err) || ac.signal.aborted) {
@@ -405,6 +437,16 @@ export const ReadwiseSync = () => {
       toMergeSupplementDocs: p.toMergeSupplementDocs.filter((m) => selected.has(m.id)),
       toFoldLookupDuplicates: p.toFoldLookupDuplicates.filter((d) => selected.has(d.id)),
       toMakeIncremental: p.toMakeIncremental.filter((e) => selected.has(e.id)),
+      toAddPapers: p.toAddPapers
+        .filter((entry) => paperParts(entry).some((part) => selected.has(part.id)))
+        .map((entry) => ({
+          entry,
+          highlightIds: new Set<number>(entry.highlights.filter((h) => selected.has(`${entry.id}:${h.id}`)).map((h) => h.id)),
+          summary: selected.has(`${entry.id}:summary`),
+          noteBookIds: new Set<number>(
+            entry.notes.filter((n) => selected.has(`${entry.id}:note:${n.bookId}`)).map((n) => n.bookId)
+          ),
+        })),
     };
 
     const total =
@@ -414,7 +456,8 @@ export const ReadwiseSync = () => {
       selection.toAddSupplements.length +
       selection.toMergeSupplementDocs.length +
       selection.toFoldLookupDuplicates.length +
-      selection.toMakeIncremental.length;
+      selection.toMakeIncremental.length +
+      selection.toAddPapers.length;
     if (total === 0) {
       await plugin.app.toast('Nothing selected to apply.');
       return;
@@ -449,6 +492,7 @@ export const ReadwiseSync = () => {
         `${result.highlightsAdded} highlight(s)` +
         (result.supplementsAdded ? ` and ${result.supplementsAdded} supplement(s)` : '') +
         ' added' +
+        (result.paperPages ? `, ${result.addedToPapers} item(s) added to ${result.paperPages} paper page(s)` : '') +
         (result.mergedDocs ? `, ${result.mergedDocs} supplement document(s) folded in` : '') +
         (result.foldedLookups ? `, ${result.foldedLookups} duplicate lookup rem(s) folded` : '') +
         (result.madeIncremental ? `, ${result.madeIncremental} made Incremental` : '') +
@@ -515,6 +559,7 @@ export const ReadwiseSync = () => {
   const mergeLeafIds = plan ? plan.toMergeSupplementDocs.map((m) => m.id) : [];
   const dupLeafIds = plan ? plan.toFoldLookupDuplicates.map((d) => d.id) : [];
   const incLeafIds = plan ? plan.toMakeIncremental.map((e) => e.id) : [];
+  const paperLeafIds = plan ? plan.toAddPapers.flatMap((e) => paperParts(e).map((part) => part.id)) : [];
 
   const pct = progress && progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
   // While an apply is in flight, hide the (potentially 1000+ row) results list AND the Log box.
@@ -718,6 +763,52 @@ export const ReadwiseSync = () => {
                       <span>{clip(h.text)}</span>
                     </div>
                   ))}
+                </div>
+              ))}
+            </Section>
+
+            <Section title="Will add to Zotero papers" count={plan.toAddPapers.length} {...sectionProps('papers', paperLeafIds)}>
+              <div style={{ paddingLeft: 16, marginBottom: 6, fontSize: 12, color: '#6b7280' }}>
+                Under the “{PAPER.heading}” heading on each paper's own page in {papersPage}. Nothing else on the page is changed.
+              </div>
+              {plan.toAddPapers.map((e) => (
+                <div key={e.id} style={{ marginBottom: 6 }}>
+                  <div style={{ fontWeight: 600 }}>
+                    {e.name}{' '}
+                    <span style={{ color: '#6b7280', fontWeight: 400 }}>
+                      · {clip(e.title)} (+{paperParts(e).length})
+                    </span>
+                    {mark(e.id)}
+                  </div>
+                  {paperParts(e).map((part) => (
+                    <div key={part.id} style={{ ...rowStyle, paddingLeft: 16 }}>
+                      <Check checked={selected.has(part.id)} disabled={busy || applied} onChange={() => toggle(part.id)} />
+                      <span>{clip(part.text)}</span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </Section>
+
+            <Section
+              title="Zotero papers waiting for their page"
+              count={plan.papersWaiting.length}
+              isOpen={!collapsed.has('waiting')}
+              onToggle={() => toggleCollapse('waiting')}
+            >
+              <div style={{ paddingLeft: 16, fontSize: 12, color: '#6b7280' }}>
+                {plan.paperItemsMissing
+                  ? `RemNote found no ${papersPage}, where Remzot makes these pages. If it is there, press Refresh; if not, sync Remzot first.`
+                  : `No page with exactly this name directly under ${papersPage}. Remzot makes these pages: sync it, then press Refresh here.`}
+              </div>
+              {plan.papersWaiting.map((w, i) => (
+                <div key={`${w.citekey}:${i}`} style={{ ...rowStyle, paddingLeft: 16 }}>
+                  <span>
+                    {w.citekey}
+                    <span style={{ color: '#6b7280' }}>
+                      {' '}· {clip(w.title)} · {w.highlights} highlight{w.highlights === 1 ? '' : 's'}
+                    </span>
+                  </span>
                 </div>
               ))}
             </Section>

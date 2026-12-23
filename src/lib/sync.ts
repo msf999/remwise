@@ -1,7 +1,7 @@
 /** Add-only sync: copy tagged Readwise highlights into `Readwise / Sources` and keep source metadata
  *  fresh. Highlights are plain bullets (dedup via a per-source ledger); sources have a powerup with
  *  metadata + a hidden ledger. Adapted from the Zot2Rem sync engine. */
-import { PORTAL_TYPE, RemType, type PluginRem, type RNPlugin, type RichTextInterface } from '@remnote/plugin-sdk';
+import type { PluginRem, RNPlugin, RichTextInterface } from '@remnote/plugin-sdk';
 import {
   AUTHOR_TITLE_SEP,
   CATEGORY_LABEL,
@@ -11,6 +11,7 @@ import {
   IE,
   LOCATION_LABEL,
   NOT_IN_READER,
+  PAPER_POWERUP,
   READER_ARCHIVE,
   SETTINGS,
   SOURCE_POWERUP,
@@ -21,25 +22,33 @@ import {
   type UpdatableField,
 } from './consts';
 import {
-  colorFormat,
-  firstHighlightDateParts,
-  highlightLocationLabel,
-  matchesCategoryFilter,
-  matchesTagFilter,
-  sourceMatchesTagFilter,
-} from './readwiseApi';
+  applyPaper,
+  PAPER_POWERUP_MISSING,
+  paperCitekey,
+  type PaperEntry,
+  type PaperSelection,
+  type PaperSource,
+  planPapers,
+  type WaitingPaper,
+} from './papers';
+import { firstHighlightDateParts, matchesCategoryFilter, matchesTagFilter, sourceMatchesTagFilter } from './readwiseApi';
+import {
+  addHighlight,
+  ensureRoot,
+  errMsg,
+  findPowerup,
+  type HighlightLook,
+  isStructuralRem,
+  LEDGER_CHECKPOINT,
+  nameKey,
+  parseLedger,
+  remName,
+  serializeLedger,
+  sleepMs,
+  yieldToHost,
+} from './shared';
 import type { SyncLog } from './log';
 import type { ReaderInfo, ReadwiseHighlight, ReadwiseSource } from './types/readwise';
-
-const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-
-/** Yield to the macrotask queue so the plugin-widget iframe can paint, run GC, and answer the host's
- *  liveness pings BETWEEN apply items. Without this a large apply is one tight burst of thousands of
- *  SDK round-trips and the iframe can exhaust its renderer-process memory → the browser kills the frame
- *  (the grey "sad tab" crash seen on big syncs). A macrotask (setTimeout) — not a microtask — is what
- *  actually lets the event loop breathe between items. */
-const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
-const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Display/base title for a source with no title. Stored in the `baseTitle` slot too, so an untitled
  *  doc groups the same way on every run (a blank slot would fall back to the doc name). */
@@ -249,6 +258,17 @@ export interface SyncPlan {
   /** Existing docs to enrol in Incremental Everything: moved into the Archive since the last sync, or
    *  not enrolled at their first sync after all (see `IncrementalEntry`). */
   toMakeIncremental: IncrementalEntry[];
+  /** Zotero papers with something to add to their own pages (`papers.ts`). They get no source document, no
+   *  lookup entries and no Incremental Everything enrolment. */
+  toAddPapers: PaperEntry[];
+  /** Zotero papers with highlights to copy, but no page under `Zotero/Items` yet. */
+  papersWaiting: WaitingPaper[];
+  /** RemNote found no `Zotero/Items` at all, which is why they wait. */
+  paperItemsMissing: boolean;
+  /** Zotero papers whose highlights the tag filter leaves out, and the tags they all carry. */
+  papersHeldBack: { count: number; tags: string[] };
+  /** Pieces an interrupted apply left directly under `Readwise/`, meant for a paper's page. */
+  paperLeftovers: number;
   /** The enrolment rule this plan was computed under (the popup words its hints from it). */
   incMode: IncrementalMode;
   /** Set only when "Make source docs Incremental" is ON but Incremental Everything is not running: how
@@ -333,48 +353,11 @@ export interface SyncContext {
    *  enrolled, for the popup's warning (`SyncPlan.incMissed`). */
   incWanted: IncrementalMode;
   incSetup?: IncSetup | null;
+  /** The test suite's stand-in for `Zotero/Items`, where the plugin could not clean up after itself. */
+  paperItems?: PluginRem;
 }
 
 // ───────────────────────── Small rem helpers (adapted from Zot2Rem) ─────────────────────────
-
-async function remName(plugin: RNPlugin, rem: PluginRem): Promise<string> {
-  return rem.text ? (await plugin.richText.toString(rem.text)).trim() : '';
-}
-
-/** NFC + whitespace-collapse for name/value comparisons (stops phantom re-write loops). */
-function nameKey(s: string): string {
-  return s.normalize('NFC').replace(/\s+/g, ' ').trim();
-}
-
-/** True for RemNote's internal machinery rems (powerup defs, slots, property rems). Never content. */
-/**
- * RemNote's hidden References section: a SEARCH portal it stores INSIDE a document (`query:<the doc>`)
- * the first time a doc with backlinks is shown. It never renders as a bullet, but `getChildrenRem()`
- * returns it, so a fold used to MOVE it as if it were content — into the canonical lookup rem, or into a
- * main document's Supplements section (review finding, 2026-11-24; Remzot's `isSearchPortal`, its R-031).
- * A portal the USER made is a different portal type and stays content. Only portals pay a host call.
- */
-async function isSearchPortal(rem: PluginRem): Promise<boolean> {
-  if (rem.type !== RemType.PORTAL) return false;
-  try {
-    return (await rem.getPortalType()) === PORTAL_TYPE.SEARCH_PORTAL;
-  } catch {
-    return false;
-  }
-}
-
-async function isStructuralRem(rem: PluginRem): Promise<boolean> {
-  if (await isSearchPortal(rem)) return true;
-  const flags = await Promise.all([
-    rem.isPowerup().catch(() => false),
-    rem.isPowerupProperty().catch(() => false),
-    rem.isPowerupSlot().catch(() => false),
-    rem.isPowerupEnum().catch(() => false),
-    rem.isPowerupPropertyListItem().catch(() => false),
-    rem.isSlot().catch(() => false),
-  ]);
-  return flags.some(Boolean);
-}
 
 async function getProp(rem: PluginRem, slot: string): Promise<string> {
   try {
@@ -469,17 +452,6 @@ async function ensureSourcesParent(plugin: RNPlugin): Promise<PluginRem> {
     await sources.setIsDocument(true);
   }
   return sources;
-}
-
-async function ensureRoot(plugin: RNPlugin): Promise<PluginRem> {
-  let root = await plugin.rem.findByName([HIERARCHY.root], null);
-  if (!root) {
-    root = await plugin.rem.createRem();
-    if (!root) throw new Error('Failed to create the Readwise root document.');
-    await root.setText([HIERARCHY.root]);
-    await root.setIsDocument(true);
-  }
-  return root;
 }
 
 /** Find the OLDEST non-structural child of `parent` named `name`. One scan per parent per run. */
@@ -713,30 +685,6 @@ export async function slotHealth(
 
 // ───────────────────────── Ledger ─────────────────────────
 
-/** Parse the synced-highlight-ids ledger. Missing/blank → empty Set (silently — a fresh doc has none);
- *  present-but-unparseable → empty Set PLUS a warning log line (never silently empties a corrupt
- *  ledger). Always WRITE with serializeLedger. */
-function parseLedger(raw: string, log?: SyncLog): Set<string> {
-  const s = (raw ?? '').trim();
-  if (!s) return new Set();
-  try {
-    const arr = JSON.parse(s);
-    if (Array.isArray(arr)) return new Set(arr.map((x) => String(x)));
-    throw new Error('not an array');
-  } catch {
-    log?.log('plan', 'WARNING: a source has an unreadable sync ledger — treating as empty; its highlights may be re-copied.');
-    return new Set();
-  }
-}
-
-const serializeLedger = (ids: Set<string>): RichTextInterface => [JSON.stringify([...ids])];
-
-/** Checkpoint the ledger every N added highlights, so a failure late in a long row leaves at most N
- *  copied-but-unrecorded highlights (the one thing that can produce duplicates on the next run). A
- *  checkpoint that fails STOPS the row (review finding 3, 2026-11-25): carrying on while checkpoints
- *  fail let that tail grow without bound — hundreds of highlights copied twice. */
-const LEDGER_CHECKPOINT = 5;
-
 /** A ledger checkpoint failed (after `writeLedger`'s own retry) in an add loop: the row stops there, so
  *  no more than LEDGER_CHECKPOINT highlights go unrecorded. Returns how many it did not attempt — counted
  *  as failed, so the toast says the next sync retries them. */
@@ -787,21 +735,6 @@ async function writeLedger(rem: PluginRem, ids: Set<string>, log?: SyncLog): Pro
 }
 
 // ───────────────────────── Context build + existing scan ─────────────────────────
-
-/**
- * `getPowerupByCode`, but `undefined` when no ENABLED plugin registers the code. The host does not
- * resolve to undefined for such a code — it THROWS "Cannot find powerup" — even when the powerup's rem
- * is still in the knowledge base (found live 2026-11-24 with Incremental Everything switched off: an
- * unguarded lookup made the whole preview fail whenever "Make source docs Incremental" was on).
- * `rem.hasPowerup` of an unregistered code is safe: it just answers false.
- */
-export async function findPowerup(plugin: RNPlugin, code: string): Promise<PluginRem | undefined> {
-  try {
-    return (await plugin.powerup.getPowerupByCode(code)) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 /** The Incremental Everything enrolment rule the two settings ask for (`wanted`), and the one this run
  *  can follow (`mode`: 'off' when IE is not running). A never-set "…Reader sources only once archived"
@@ -1267,77 +1200,7 @@ async function ownHighlightStart(doc: PluginRem): Promise<number> {
   return i >= 0 ? i : children.length;
 }
 
-/** How a new highlight bullet looks: its Readwise colour, and where it sits in its source. */
-interface HighlightLook {
-  colors: boolean;
-  location: boolean;
-}
 const lookOf = (ctx: SyncContext): HighlightLook => ({ colors: ctx.applyColors, location: ctx.showLocation });
-
-/** Create one highlight bullet: markdown-parsed text (color-formatted when `look.colors`, followed by its
- *  location when `look.location`), with an optional note child. The rich text is built BEFORE the rem exists (a parse failure leaves nothing
- *  behind), the rem is parented FIRST (under the Readwise root it is removable), and any failure after
- *  that removes the partial bullet again — the highlight isn't ledgered, so the next run re-adds it
- *  cleanly instead of duplicating it. */
-async function addHighlight(
-  plugin: RNPlugin,
-  sourceDoc: PluginRem,
-  h: ReadwiseHighlight,
-  look: HighlightLook,
-  position: number,
-  log?: SyncLog
-): Promise<void> {
-  const text = (h.text ?? '').trim() || '(empty highlight)';
-  let rt = await plugin.richText.parseFromMarkdown(text);
-  const fmt = look.colors ? colorFormat(h.color) : undefined;
-  if (fmt) {
-    // Colour is decoration: if the host rejects the format name (it validates more strictly than the
-    // SDK's own types — 'Pink' type-checks but throws), import the highlight PLAIN rather than lose it.
-    // Without this, one unsupported colour drops the bullet AND keeps it out of the ledger, so it is
-    // retried and fails on every future sync.
-    try {
-      const plain = await plugin.richText.toString(rt);
-      rt = await plugin.richText.applyTextFormatToRange(rt, 0, plain.length, fmt as never);
-    } catch (err) {
-      log?.log('apply', `  highlight ${h.id}: colour "${fmt}" rejected by RemNote (${errMsg(err)}) — imported as plain text.`);
-    }
-  }
-  // "Show each highlight's location" (default OFF; REMINDERS.md R-008, 2026-11-25): where it sits in its
-  // source, as plain text after the highlight — outside the colour range, before the pin.
-  const where = look.location ? highlightLocationLabel(h) : '';
-  if (where) rt = [...rt, ` (${where})`];
-  // Append a 📌 pin — a markdown hyperlink to the highlight's classic Readwise open-link
-  // (readwise.io/open/<id>) — preceded by an explicit space element so it's separated from the
-  // highlight text (parseFromMarkdown trims a leading space). Parsed separately so the pin never
-  // inherits the highlight color; the URL is embedded directly in the link element.
-  const sourceUrl = (h.readwise_url ?? '').trim() || (h.url ?? '').trim();
-  if (sourceUrl) {
-    const pinRt = await plugin.richText.parseFromMarkdown(`[📌](${sourceUrl})`);
-    rt = [...rt, ' ', ...pinRt];
-  }
-  const note = (h.note ?? '').trim();
-
-  const rem = await plugin.rem.createRem();
-  if (!rem) throw new Error('createRem returned undefined for a highlight');
-  try {
-    // Explicit position: setParent PREPENDS by default, which would reverse Readwise's order.
-    await rem.setParent(sourceDoc, position);
-    await rem.setText(rt);
-    if (note) {
-      const noteRem = await plugin.rem.createRem();
-      if (noteRem) {
-        await noteRem.setParent(rem);
-        await noteRem.setText([note]);
-      }
-    }
-  } catch (err) {
-    // Sanctioned delete #3 of 4 (see the Delete-scope design note): the per-bullet counterpart of
-    // createSourceDoc's rollback. Best effort — if `setParent` was what failed, the rem is not yet under
-    // the Readwise root and the manifest's Delete scope does not reach it.
-    await rem.remove().catch(() => undefined); // removes the note child with it
-    throw err;
-  }
-}
 
 // ───────────────────────── Incremental Everything (optional) ─────────────────────────
 
@@ -1772,6 +1635,8 @@ export async function computeSyncPlan(
   }[] = [];
   const existingTouched: { es: ExistingSource; source: ReadwiseSource; eligible: ReadwiseHighlight[] }[] = [];
   const supplementals: { source: ReadwiseSource; eligible: ReadwiseHighlight[] }[] = [];
+  const papers: PaperSource[] = [];
+  const papersHeldBack = { count: 0, tags: [] as string[] };
   let matchingHighlights = 0;
   let excludedByCategory = 0;
 
@@ -1788,6 +1653,18 @@ export async function computeSyncPlan(
       (h) => !h.is_deleted && (wholeSource || matchesTagFilter(h, ctx.tagList))
     );
     matchingHighlights += eligible.length;
+    // A Zotero paper's highlights go to the paper's own page (planned below), and nothing else is made for
+    // it: none of what follows sees it.
+    const citekey = paperCitekey(linkOf(s, ctx));
+    if (citekey !== undefined) {
+      if (eligible.length) papers.push({ source: s, citekey, eligible });
+      else if ((s.highlights ?? []).some((h) => !h.is_deleted)) {
+        const tags = (s.book_tags ?? []).map((t) => t.name);
+        papersHeldBack.tags = papersHeldBack.count ? papersHeldBack.tags.filter((t) => tags.includes(t)) : tags;
+        papersHeldBack.count += 1;
+      }
+      continue;
+    }
     // A supplemental is routed to its main source below — or, failing that, to a document of its own.
     if (isSupplemental(s)) {
       if (eligible.length) supplementals.push({ source: s, eligible });
@@ -2192,6 +2069,9 @@ export async function computeSyncPlan(
       toUpdateSources.push({ id: `su:${es.rem._id}`, name: es.name, rem: es.rem, source: undefined, changes });
   }
 
+  const { papersInSync, ...papersPlan } = await planPapers(plugin, papers, ctx.paperItems, log);
+  alreadyInSync.push(...papersInSync);
+
   log?.log(
     'plan',
     `Plan: ${toCreateSources.length} create (${newSupplementDocs.length} supplement doc(s)), ` +
@@ -2214,6 +2094,8 @@ export async function computeSyncPlan(
     toMergeSupplementDocs,
     toFoldLookupDuplicates,
     toMakeIncremental,
+    ...papersPlan,
+    papersHeldBack,
     incMode: ctx.incMode,
     incMissed: ieMissing ? missed.size : undefined,
     alreadyInSync,
@@ -2235,6 +2117,7 @@ export interface ApplySelection {
   toMergeSupplementDocs: SupplementMerge[];
   toFoldLookupDuplicates: LookupDuplicate[];
   toMakeIncremental: IncrementalEntry[];
+  toAddPapers: PaperSelection[];
 }
 
 export interface ApplyCallbacks {
@@ -2593,8 +2476,8 @@ async function applyAddSupplements(
 
 /**
  * Apply the selection. Order: fold duplicate lookup rems → update sources → add highlights → add
- * supplements → create sources → merge supplement docs → make archived docs incremental. Aborts
- * up-front (zero changes) if the powerup isn't registered (plugin not reloaded). Per-row `onItemDone`
+ * supplements → add to papers' pages → create sources → merge supplement docs → make archived docs
+ * incremental. Aborts up-front (zero changes) if a powerup it needs isn't registered (plugin not reloaded). Per-row `onItemDone`
  * for progress. `failed` counts ROWS that threw; `highlightsFailed` counts individual highlights that
  * failed inside an otherwise-successful row (left out of the ledger, so the next sync re-stages them);
  * `madeIncremental` counts every doc enrolled in Incremental Everything, ride-alongs included, and
@@ -2611,6 +2494,9 @@ export async function applySyncPlan(
   updated: number;
   highlightsAdded: number;
   supplementsAdded: number;
+  /** What Zotero papers got: highlights, summaries and notes, and on how many pages. */
+  addedToPapers: number;
+  paperPages: number;
   highlightsFailed: number;
   /** Supplement documents folded into their main document (and deleted). */
   mergedDocs: number;
@@ -2632,12 +2518,19 @@ export async function applySyncPlan(
     log?.log('apply', `ERROR (precondition): ${msg}`);
     throw new Error(msg);
   }
+  // `?? []` here and below: see the make-incremental loop.
+  if (selection.toAddPapers?.length && !(await findPowerup(plugin, PAPER_POWERUP))) {
+    log?.log('apply', `ERROR (precondition): ${PAPER_POWERUP_MISSING}`);
+    throw new Error(`${PAPER_POWERUP_MISSING} No changes were made.`);
+  }
 
   const syncedAt = Date.now();
   let created = 0;
   let updated = 0;
   let highlightsAdded = 0;
   let supplementsAdded = 0;
+  let addedToPapers = 0;
+  let paperPages = 0;
   let highlightsFailed = 0;
   let mergedDocs = 0;
   let merged = 0;
@@ -2738,6 +2631,21 @@ export async function applySyncPlan(
     await yieldToHost();
   }
 
+  for (const picked of selection.toAddPapers ?? []) {
+    try {
+      const { added, failed: hlFailed } = await applyPaper(plugin, picked, lookOf(ctx), log);
+      addedToPapers += added;
+      highlightsFailed += hlFailed;
+      if (added) paperPages += 1;
+      onItemDone(picked.entry.id, true);
+    } catch (err) {
+      failed += 1;
+      log?.log('apply', `PAPER FAILED for ${picked.entry.name}: ${errMsg(err)}`);
+      onItemDone(picked.entry.id, false);
+    }
+    await yieldToHost();
+  }
+
   if (selection.toCreateSources.length) {
     const parent = await ensureSourcesParent(plugin);
     for (const entry of selection.toCreateSources) {
@@ -2825,8 +2733,8 @@ export async function applySyncPlan(
 
   log?.log(
     'apply',
-    `Done: ${created} created, ${updated} updated, ${highlightsAdded} highlights + ${supplementsAdded} supplement(s) added ` +
-      `(${highlightsFailed} failed), ${mergedDocs} supplement doc(s) merged (${merged} bullet(s) moved), ` +
+    `Done: ${created} created, ${updated} updated, ${highlightsAdded} highlights + ${supplementsAdded} supplement(s) added, ` +
+      `${addedToPapers} item(s) added on ${paperPages} paper page(s) (${highlightsFailed} failed), ${mergedDocs} supplement doc(s) merged (${merged} bullet(s) moved), ` +
       `${foldedLookups} duplicate lookup rem(s) folded, ${madeIncremental} made incremental (${enrolFailed} more failed), ` +
       `${failed} row(s) failed.`
   );
@@ -2835,6 +2743,8 @@ export async function applySyncPlan(
     updated,
     highlightsAdded,
     supplementsAdded,
+    addedToPapers,
+    paperPages,
     highlightsFailed,
     mergedDocs,
     foldedLookups,

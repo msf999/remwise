@@ -11,6 +11,8 @@ import {
   CATEGORIES,
   CATEGORY_LABEL,
   categorySettingId,
+  PAPER_POWERUP,
+  PAPER_SLOTS,
   SETTINGS,
   SOURCE_POWERUP,
   SOURCE_SLOTS,
@@ -18,7 +20,9 @@ import {
 } from '../lib/consts';
 // Namespace imports used ONLY by the dev-server-gated test hook at the end of onActivate.
 import * as consts from '../lib/consts';
+import * as papers from '../lib/papers';
 import * as api from '../lib/readwiseApi';
+import * as shared from '../lib/shared';
 import * as sync from '../lib/sync';
 
 async function onActivate(plugin: ReactRNPlugin) {
@@ -140,6 +144,27 @@ async function onActivate(plugin: ReactRNPlugin) {
     },
   });
 
+  // ── Powerup: marks the "Readwise Highlights" heading on a Zotero paper's page (R-025, 2026-12-23) ──
+  // Separate from the one above, whose visible properties would show on the page. Hidden slots only.
+  await plugin.app.registerPowerup({
+    name: 'Readwise Paper Highlights',
+    code: PAPER_POWERUP,
+    description:
+      "Marks the heading on a paper's page that holds its Readwise highlights, and remembers which ones were copied.",
+    options: {
+      properties: [
+        { code: PAPER_SLOTS.bookIds, name: 'Readwise Book IDs', onlyProgrammaticModifying: true, hidden: true },
+        { code: PAPER_SLOTS.syncedHighlightIds, name: 'Synced Highlight IDs', onlyProgrammaticModifying: true, hidden: true },
+      ],
+    },
+  });
+  // RemNote shows a powerup as a tag beside the rem. On this heading it says nothing, so hide that one tag
+  // and leave the user's own. If RemNote renames these classes, the tag merely shows again.
+  await plugin.app.registerCSS(
+    PAPER_POWERUP,
+    `[data-rem-tags~="${PAPER_POWERUP}"] .hierarchy-editor__tag-bar__tag:has(.rem-powerup-icon) { display: none; }`
+  );
+
   // ── Sync popup + commands ──────────────────────────────────────────────────
   await plugin.app.registerWidget(SYNC_WIDGET, WidgetLocation.Popup, {
     dimensions: { height: 800, width: 1000 },
@@ -171,7 +196,7 @@ async function onActivate(plugin: ReactRNPlugin) {
   // so it cannot change how the plugin behaves.
   try {
     if (typeof location !== 'undefined' && location.hostname === 'localhost') {
-      (globalThis as unknown as Record<string, unknown>).__remwise = { plugin, sync, api, consts };
+      (globalThis as unknown as Record<string, unknown>).__remwise = { plugin, sync, papers, shared, api, consts };
     }
   } catch {
     /* a test hook must never break activation */

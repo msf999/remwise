@@ -21,7 +21,7 @@ as properties, with its highlights as bullets beneath it.
 > Remwise's own: housekeeping you can untick in the preview (an emptied supplement document once its
 > highlights have moved into the book, or a duplicate Author / Category / Location / Date entry), and its own
 > half-finished work when a write fails (a document it was still creating, or a highlight bullet it had
-> only half written).
+> only half written). It can delete only under `Readwise/`, never on a Zotero paper's page.
 
 > [!WARNING]
 > **Vibe-coded — experimental.** Remwise was built largely by prompting an AI assistant, with light
@@ -63,6 +63,26 @@ as properties, with its highlights as bullets beneath it.
   symmetrically (`Author - Title` → `Author - Title — Category` → `… — Category — [id]`), so they never
   clash.
 
+### Highlights of Zotero papers (with Remzot)
+Highlights you make in Readwise Reader on a paper from your Zotero library go to that paper's **own page**,
+the one [Remzot](https://github.com/msf999/remzot) makes under `Zotero/Items`, and not to a document under
+`Readwise/`. Reader documents count as papers when their link ends in `#citekey=` and the paper's citekey
+(percent-encoded), e.g. `https://doi.org/10.1103/PhysRevLett.111.045502#citekey=richter2013`.
+- **Under a heading of their own.** Remwise adds a **Readwise Highlights** heading at the end of the page
+  (or uses the one that is there) and puts the paper's summary and your note on the whole document under
+  it, once each, then the highlights. Each highlight has its 📌 link, and your note on it as a child bullet.
+  Nothing else on the page is changed.
+- **Equations** written as `$…$` or `$$…$$` become Remnote LaTeX.
+- **The page must be there already**, named exactly like the citekey and directly under `Zotero/Items`.
+  Until it is, the preview lists the paper as waiting, and every sync looks again. Remwise never makes the
+  page itself.
+- **It remembers what it copied**, on the heading: after the citekey changes, after a second upload of the
+  same paper, and when you rename or move the heading. A bullet you delete stays deleted. If you delete the
+  heading as well, the next sync offers those highlights again, except the ones still on the page.
+- Papers get no properties and no Author, Category, Location or Date entry, and Remwise never enrols them
+  in Incremental Everything. They do follow the tag filter and the *Include Articles* setting; when the
+  filter leaves a paper out, the preview says so.
+
 ### Incremental Everything (optional)
 When enabled, source documents are enrolled in the
 [Incremental Everything](https://github.com/bjsi/incremental-everything) plugin, due today (they join its
@@ -92,9 +112,9 @@ sync still works, and the preview warns you before you apply.
 The **Sync Readwise** popup never changes anything until you say so. **Get from Readwise** fetches your
 library and shows the plan grouped into collapsible, selectable categories — *Will create (sources)*
 (grouped by category), *Will update source*, *Will add highlights*, *Will add supplements*, *Will make
-Incremental*, *Will merge supplement documents into their source*, *Will fold
-duplicate Author / Category / Location / Date rems*, and read-only *Already in sync* — each shown only when it
-has something in it, with per-row and select-all checkboxes, a live fetch progress bar, then per-item
+Incremental*, *Will add to Zotero papers*, *Will merge supplement documents into their source*, *Will fold
+duplicate Author / Category / Location / Date rems*, and the read-only *Zotero papers waiting for their page* and
+*Already in sync* — each shown only when it has something in it, with per-row and select-all checkboxes, a live fetch progress bar, then per-item
 ✅/❌ and a completion toast. A collapsible **Log** box (with a copy button) shows the full diagnostic
 log.
 
@@ -184,7 +204,7 @@ by that author.
 | Setting | Default | What it does |
 | --- | --- | --- |
 | **Readwise access token** | — | Your token from [readwise.io/access_token](https://readwise.io/access_token). A read-only token is fine. **Required.** |
-| **Tags to copy (comma-separated)** | _(empty)_ | Copy highlights carrying one of these tags (case-insensitive); if a SOURCE itself carries the tag, ALL of its highlights are copied. Empty = copy every highlight. Tip: start with a single tag (e.g. `science`) to see how it looks. |
+| **Tags to copy (comma-separated)** | _(empty)_ | Copy highlights carrying one of these tags (case-insensitive); if a SOURCE itself carries the tag, ALL of its highlights are copied. Empty = copy every highlight. Tip: start with a single tag (e.g. `science`) to see how it looks. Zotero papers follow the filter too: add the tag they carry in Readwise. |
 | **Apply highlight colors** | Off | On = each highlight's Readwise color (yellow / blue / pink / orange / green / purple) is applied as a Remnote highlight color. Off = highlights import as plain text. |
 | **Show each highlight's location** | Off | On = each NEW highlight ends with where it sits in its source: "p. 42" for a page, "loc. 1234" for a Kindle location, "12:34" for a podcast or video (sources that give no such place get nothing). Highlights already in Remnote are never edited, so they stay as they are. |
 | **Include Books / Articles / Tweets / Podcasts / Supplementals** | On (each) | Five toggles — include each Readwise category when syncing. Turn all five off and nothing syncs (the popup tells you so). *Supplementals* adds curated popular highlights to the **Supplements** section of the matching source, not a document of its own. |

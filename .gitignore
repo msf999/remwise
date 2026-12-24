@@ -23,3 +23,6 @@ PluginZip.zip
 TESTPLAN.md
 TESTRESULTS.md
 scripts/
+
+# Reviews by outside sessions: what was sent to them and what came back
+cloud-sessions/

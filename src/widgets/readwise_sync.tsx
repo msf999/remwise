@@ -102,8 +102,8 @@ const INC_REASON: Record<IncrementalReason, string> = {
 
 /** The tickable parts of a Zotero paper's row, in the order they stand on its page. */
 const paperParts = (e: PaperEntry): { id: string; text: string }[] => [
-  ...(e.summary ? [{ id: `${e.id}:summary`, text: PAPER.summaryLabel + e.summary }] : []),
-  ...e.notes.map((n) => ({ id: `${e.id}:note:${n.bookId}`, text: PAPER.noteLabel + n.text })),
+  ...(e.summary ? [{ id: `${e.id}:summary`, text: PAPER.labels.summary + e.summary.text }] : []),
+  ...e.notes.map((n) => ({ id: `${e.id}:note:${n.bookId}`, text: PAPER.labels.note + n.text })),
   ...e.highlights.map((h) => ({ id: `${e.id}:${h.id}`, text: h.text })),
 ];
 const papersPage = `${PAPER.root}/${PAPER.items}`;
@@ -328,15 +328,17 @@ export const ReadwiseSync = () => {
         warnings.push(
           `${count} Zotero paper(s) have highlights that your tag filter leaves out. To copy them to the papers' pages, ` +
             (carried.length
-              ? `add ${carried.slice(0, 3).map((t) => `“${t.toLowerCase()}”`).join(' or ')} to the tag filter in the plugin settings`
+              ? `add ${carried.slice(0, 3).map((t) => `“${t}”`).join(' or ')} to the tag filter in the plugin settings`
               : 'give the papers one of the filter’s tags in Readwise') +
             ', then press Refresh.'
         );
       }
+      if (p.papersError)
+        warnings.push(`Zotero papers are left out of this preview; press Refresh to try again. The reason: ${p.papersError}`);
       if (p.paperLeftovers)
         warnings.push(
-          `${p.paperLeftovers} unfinished piece(s) of an interrupted sync are directly under ${HIERARCHY.root}, meant for a ` +
-            "Zotero paper's page. Delete them by hand; what they hold is offered again below."
+          `An interrupted sync left ${p.paperLeftovers} unfinished piece(s) in “${PAPER.staging}”, under ${HIERARCHY.root}. ` +
+            "You can delete that bullet: whatever is not on a paper's page yet is offered again below."
         );
       if (warnings.length) setWarning(warnings.join(' '));
 
@@ -777,6 +779,7 @@ export const ReadwiseSync = () => {
                     {e.name}{' '}
                     <span style={{ color: '#6b7280', fontWeight: 400 }}>
                       · {clip(e.title)} (+{paperParts(e).length})
+                      {e.place ? ` · its heading is in “${clip(e.place)}” now` : ''}
                     </span>
                     {mark(e.id)}
                   </div>

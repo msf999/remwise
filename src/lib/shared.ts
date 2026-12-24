@@ -1,6 +1,5 @@
 /** Small rem, ledger and highlight helpers shared by the two engines: `sync.ts` (documents under
- *  `Readwise/Sources`) and `papers.ts` (Zotero papers' own pages). Moved out of `sync.ts` unchanged on
- *  2026-12-23, except `addHighlight`, which now returns the bullet and takes an optional `HighlightText`. */
+ *  `Readwise/Sources`) and `papers.ts` (Zotero papers' own pages). */
 import { PORTAL_TYPE, RemType, type PluginRem, type RNPlugin, type RichTextInterface } from '@remnote/plugin-sdk';
 import { HIERARCHY } from './consts';
 import type { SyncLog } from './log';
@@ -116,23 +115,12 @@ export interface HighlightLook {
   location: boolean;
 }
 
-/** How a highlight's text and its note become rich text. */
-export interface HighlightText {
-  body: (plugin: RNPlugin, text: string) => Promise<RichTextInterface>;
-  note: (note: string) => RichTextInterface;
-}
-
-/** An ordinary source's: RemNote's own Markdown parser, and the note as it was typed. */
-const PLAIN_TEXT: HighlightText = {
-  body: (plugin, text) => plugin.richText.parseFromMarkdown(text),
-  note: (note) => [note],
-};
-
-/** Create one highlight bullet and return it: its text through `asText` (color-formatted when `look.colors`,
- *  followed by its location when `look.location`), with an optional note child. The rich text is built BEFORE
- *  the rem exists (a parse failure leaves nothing behind), the rem is parented FIRST (under the Readwise root
- *  it is removable), and any failure after that removes the partial bullet again — the highlight isn't
- *  ledgered, so the next run re-adds it cleanly instead of duplicating it. */
+/** Create one highlight bullet and return it: its text (color-formatted when `look.colors`, followed by its
+ *  location when `look.location`), with an optional note child. Text and note go through `asText`, a paper's
+ *  own rules; without it RemNote's Markdown parser reads the text and the note stays as it was typed. The rich
+ *  text is built BEFORE the rem exists (a parse failure leaves nothing behind), the rem is parented FIRST
+ *  (under the Readwise root it is removable), and any failure after that removes the partial bullet again —
+ *  the highlight isn't ledgered, so the next run re-adds it cleanly instead of duplicating it. */
 export async function addHighlight(
   plugin: RNPlugin,
   sourceDoc: PluginRem,
@@ -140,10 +128,10 @@ export async function addHighlight(
   look: HighlightLook,
   position: number,
   log?: SyncLog,
-  asText: HighlightText = PLAIN_TEXT
+  asText?: (text: string) => RichTextInterface
 ): Promise<PluginRem> {
   const text = (h.text ?? '').trim() || '(empty highlight)';
-  let rt = await asText.body(plugin, text);
+  let rt = asText ? asText(text) : await plugin.richText.parseFromMarkdown(text);
   const fmt = look.colors ? colorFormat(h.color) : undefined;
   if (fmt) {
     // Colour is decoration: if the host rejects the format name (it validates more strictly than the
@@ -180,10 +168,9 @@ export async function addHighlight(
     await rem.setText(rt);
     if (note) {
       const noteRem = await plugin.rem.createRem();
-      if (noteRem) {
-        await noteRem.setParent(rem);
-        await noteRem.setText(asText.note(note));
-      }
+      if (!noteRem) throw new Error("createRem returned undefined for a highlight's note");
+      await noteRem.setParent(rem);
+      await noteRem.setText(asText ? asText(note) : [note]);
     }
   } catch (err) {
     // Sanctioned delete #3 of 5 (see the Delete-scope design note): the per-bullet counterpart of

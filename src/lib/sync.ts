@@ -23,12 +23,15 @@ import {
 } from './consts';
 import {
   applyPaper,
+  noPapers,
   PAPER_POWERUP_MISSING,
   paperCitekey,
   type PaperEntry,
+  type PaperHeading,
   type PaperSelection,
   type PaperSource,
   planPapers,
+  readPaperHeadings,
   type WaitingPaper,
 } from './papers';
 import { firstHighlightDateParts, matchesCategoryFilter, matchesTagFilter, sourceMatchesTagFilter } from './readwiseApi';
@@ -267,8 +270,10 @@ export interface SyncPlan {
   paperItemsMissing: boolean;
   /** Zotero papers whose highlights the tag filter leaves out, and the tags they all carry. */
   papersHeldBack: { count: number; tags: string[] };
-  /** Pieces an interrupted apply left directly under `Readwise/`, meant for a paper's page. */
+  /** Pieces an interrupted apply left under `Readwise/` (in `PAPER.staging`), meant for a paper's page. */
   paperLeftovers: number;
+  /** Why this plan has no paper rows although the run has papers: RemNote could not be read for them. */
+  papersError?: string;
   /** The enrolment rule this plan was computed under (the popup words its hints from it). */
   incMode: IncrementalMode;
   /** Set only when "Make source docs Incremental" is ON but Incremental Everything is not running: how
@@ -596,12 +601,28 @@ async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Promise<Lo
 /** Fold ONE duplicate lookup rem into its canonical twin: move children, re-point every reference, then
  *  remove it. Throws on failure so the caller can count the row as failed and leave the rem in place. */
 async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate, log?: SyncLog): Promise<void> {
-  const { canonical, duplicate } = dup;
+  // Both copies are read again, now and between the steps: moving into a twin that was deleted meanwhile moves
+  // nothing and reports nothing, and the delete below would take the user's notes with it (review by Astra,
+  // finding R-1, 2026-12-24).
+  const asShown = async (rem: PluginRem): Promise<PluginRem> => {
+    const now = await plugin.rem.findOne(rem._id);
+    if (!now || now.parent !== rem.parent || (await remName(plugin, now)) !== (await remName(plugin, rem)))
+      throw new Error('one of the two copies has changed since the preview — press Refresh');
+    return now;
+  };
+  const canonical = await asShown(dup.canonical);
+  const duplicate = await asShown(dup.duplicate);
+  const allMoved = async (): Promise<void> => {
+    await asShown(canonical);
+    const left = (await movableChildren(duplicate)).length;
+    if (left) throw new Error(`${left} bullet(s) are still under the duplicate, so it was not deleted`);
+  };
   let pos = (await canonical.getChildrenRem()).length; // append: setParent PREPENDS by default
   for (const child of await movableChildren(duplicate)) {
     await child.setParent(canonical, pos);
     pos += 1;
   }
+  await allMoved();
   const repoint = (rt: RichTextInterface): RichTextInterface =>
     rt.map((el) => {
       if (typeof el === 'string') return el;
@@ -609,13 +630,17 @@ async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate, log?:
       if (obj.i === 'q' && obj._id === duplicate._id) return { ...(el as Record<string, unknown>), _id: canonical._id };
       return el;
     }) as RichTextInterface;
-  for (const refRem of await duplicate.remsReferencingThis()) {
+  for (const { _id } of await duplicate.remsReferencingThis()) {
+    const refRem = await plugin.rem.findOne(_id); // as it is NOW: its whole text is written back
     // BOTH fields: a powerup property's VALUE lives in the property rem's backText, so rewriting only
     // `text` would leave every source's Author/Category/Location reference pointing at the rem we are
     // about to delete — turning a tidy-up into a library-wide dangling reference.
-    if (refRem.text) await refRem.setText(repoint(refRem.text));
-    if (refRem.backText) await refRem.setBackText(repoint(refRem.backText));
+    if (refRem?.text) await refRem.setText(repoint(refRem.text));
+    if (refRem?.backText) await refRem.setBackText(repoint(refRem.backText));
   }
+  const pointing = (await duplicate.remsReferencingThis()).length + (await duplicate.taggedRem()).length;
+  if (pointing) throw new Error(`${pointing} reference(s) or tag(s) still point to the duplicate, so it was not deleted`);
+  await allMoved();
   await duplicate.remove();
   log?.log('apply', `  folded duplicate "${dup.name}" under ${dup.docName} into the oldest copy.`);
 }
@@ -1637,6 +1662,15 @@ export async function computeSyncPlan(
   const supplementals: { source: ReadwiseSource; eligible: ReadwiseHighlight[] }[] = [];
   const papers: PaperSource[] = [];
   const papersHeldBack = { count: 0, tags: [] as string[] };
+  // What goes wrong with the papers must not stop the ordinary sources: this plan then has no paper rows.
+  let papersError: string | undefined;
+  let paperHeadings: PaperHeading[] = [];
+  try {
+    paperHeadings = await readPaperHeadings(plugin, log);
+  } catch (err) {
+    papersError = errMsg(err);
+  }
+  const paperBookIds = new Set(paperHeadings.flatMap((h) => [...h.bookIds]));
   let matchingHighlights = 0;
   let excludedByCategory = 0;
 
@@ -1649,17 +1683,24 @@ export async function computeSyncPlan(
     // A highlight is eligible if its OWN tags match, OR the SOURCE carries a matching book_tag (then
     // ALL its highlights come along).
     const wholeSource = sourceMatchesTagFilter(s, ctx.tagList);
-    const eligible = (s.highlights ?? []).filter(
+    const matching = (s.highlights ?? []).filter(
       (h) => !h.is_deleted && (wholeSource || matchesTagFilter(h, ctx.tagList))
     );
+    // By id: a source that changes while its export is being fetched can bring a highlight on two pages.
+    const eligible = [...new Map(matching.map((h) => [h.id, h])).values()];
     matchingHighlights += eligible.length;
     // A Zotero paper's highlights go to the paper's own page (planned below), and nothing else is made for
-    // it: none of what follows sees it.
-    const citekey = paperCitekey(linkOf(s, ctx));
+    // it: none of what follows sees it. Its citekey is in the export's link or in Reader's; and a source that
+    // a paper's heading remembers stays a paper even if its link has lost it.
+    const citekey =
+      paperCitekey(s.source_url ?? '') ??
+      paperCitekey(readerInfoOf(s, ctx)?.sourceUrl ?? '') ??
+      (paperBookIds.has(String(s.user_book_id)) ? '' : undefined);
     if (citekey !== undefined) {
       if (eligible.length) papers.push({ source: s, citekey, eligible });
       else if ((s.highlights ?? []).some((h) => !h.is_deleted)) {
-        const tags = (s.book_tags ?? []).map((t) => t.name);
+        // The tags all of them carry, for the popup's suggestion. The filter ignores case and splits at commas.
+        const tags = (s.book_tags ?? []).map((t) => t.name.trim().toLowerCase()).filter((t) => t && !t.includes(','));
         papersHeldBack.tags = papersHeldBack.count ? papersHeldBack.tags.filter((t) => tags.includes(t)) : tags;
         papersHeldBack.count += 1;
       }
@@ -2069,7 +2110,14 @@ export async function computeSyncPlan(
       toUpdateSources.push({ id: `su:${es.rem._id}`, name: es.name, rem: es.rem, source: undefined, changes });
   }
 
-  const { papersInSync, ...papersPlan } = await planPapers(plugin, papers, ctx.paperItems, log);
+  let papersPlan = noPapers();
+  try {
+    if (!papersError) papersPlan = await planPapers(plugin, papers, paperHeadings, ctx.paperItems, log);
+  } catch (err) {
+    papersError = errMsg(err);
+  }
+  if (papersError && papers.length) log?.log('plan', `ERROR: ${papers.length} Zotero paper(s) left out: ${papersError}`);
+  const { papersInSync, ...paperRows } = papersPlan;
   alreadyInSync.push(...papersInSync);
 
   log?.log(
@@ -2094,7 +2142,8 @@ export async function computeSyncPlan(
     toMergeSupplementDocs,
     toFoldLookupDuplicates,
     toMakeIncremental,
-    ...papersPlan,
+    ...paperRows,
+    papersError: papers.length ? papersError : undefined,
     papersHeldBack,
     incMode: ctx.incMode,
     incMissed: ieMissing ? missed.size : undefined,
@@ -2633,11 +2682,12 @@ export async function applySyncPlan(
 
   for (const picked of selection.toAddPapers ?? []) {
     try {
-      const { added, failed: hlFailed } = await applyPaper(plugin, picked, lookOf(ctx), log);
+      const { added, failed: hlFailed, remembered } = await applyPaper(plugin, picked, lookOf(ctx), log);
       addedToPapers += added;
       highlightsFailed += hlFailed;
       if (added) paperPages += 1;
-      onItemDone(picked.entry.id, true);
+      if (!remembered) failed += 1;
+      onItemDone(picked.entry.id, remembered && !hlFailed);
     } catch (err) {
       failed += 1;
       log?.log('apply', `PAPER FAILED for ${picked.entry.name}: ${errMsg(err)}`);

@@ -34,7 +34,8 @@ as properties, with its highlights as bullets beneath it.
 
 ### Highlight sync (Readwise → Remnote)
 - **Each source → a document** under `Readwise/Sources` (added newest-first), tagged the **`Readwise
-  Source`** powerup — one doc per book, article, tweet, or podcast.
+  Source`** powerup — one doc per book, article, tweet, or podcast. (Zotero papers are the exception, see
+  below.)
 - **Titled `Author - Title`**, so every author's works sit together when you sort by name, and the
   author is visible on a flashcard's source in the queue. Sources with no author keep just the title.
 - **Supplemental highlights** (Readwise's curated popular highlights for a book) are *not* a separate
@@ -66,22 +67,30 @@ as properties, with its highlights as bullets beneath it.
 ### Highlights of Zotero papers (with Remzot)
 Highlights you make in Readwise Reader on a paper from your Zotero library go to that paper's **own page**,
 the one [Remzot](https://github.com/msf999/remzot) makes under `Zotero/Items`, and not to a document under
-`Readwise/`. Reader documents count as papers when their link ends in `#citekey=` and the paper's citekey
+`Readwise/`. A document counts as a paper when its link contains `#citekey=` and the paper's citekey
 (percent-encoded), e.g. `https://doi.org/10.1103/PhysRevLett.111.045502#citekey=richter2013`.
 - **Under a heading of their own.** Remwise adds a **Readwise Highlights** heading at the end of the page
-  (or uses the one that is there) and puts the paper's summary and your note on the whole document under
-  it, once each, then the highlights. Each highlight has its 📌 link, and your note on it as a child bullet.
-  Nothing else on the page is changed.
-- **Equations** written as `$…$` or `$$…$$` become Remnote LaTeX.
+  (or uses the one that is there). Under it go the paper's summary and your note on the whole document, once
+  each, and then the highlights, with your note on each as a child bullet. Each ends in a 📌 link to
+  Readwise. A paper without highlights gets nothing, and nothing else on the page is changed.
+- **The text comes as it is in Reader.** Equations written as `$…$` or `$$…$$` become Remnote LaTeX, with an
+  equation's number beside it, and links stay links. Stars, underscores and brackets stay what they are.
 - **The page must be there already**, named exactly like the citekey and directly under `Zotero/Items`.
   Until it is, the preview lists the paper as waiting, and every sync looks again. Remwise never makes the
   page itself.
 - **It remembers what it copied**, on the heading: after the citekey changes, after a second upload of the
   same paper, and when you rename or move the heading. A bullet you delete stays deleted. If you delete the
-  heading as well, the next sync offers those highlights again, except the ones still on the page.
+  heading as well, the next sync offers those highlights again, except the ones whose 📌 link is still on the
+  page.
+- **It writes only where the preview said.** If the page or the heading has been moved, renamed or deleted
+  since, that paper's row fails and nothing is written: press **Refresh**.
+- **An interrupted sync leaves nothing half-written on the page.** If you close Remnote in the middle, the
+  unfinished part stays under `Readwise/`, in a bullet named **Unfinished copy (safe to delete)**, and the
+  next sync offers it again from the start.
 - Papers get no properties and no Author, Category, Location or Date entry, and Remwise never enrols them
   in Incremental Everything. They do follow the tag filter and the *Include Articles* setting; when the
   filter leaves a paper out, the preview says so.
+- A document that version 0.7.1 or older made for a paper stays in `Readwise/Sources`, without new highlights.
 
 ### Incremental Everything (optional)
 When enabled, source documents are enrolled in the
@@ -122,7 +131,8 @@ log.
 
 ## How your library looks in Remnote
 
-Remwise creates one top-level **`Readwise`** document and files everything beneath it:
+Remwise creates one top-level **`Readwise`** document and files everything beneath it, except the highlights
+of Zotero papers:
 
 ```
 Readwise/
@@ -205,7 +215,7 @@ by that author.
 | --- | --- | --- |
 | **Readwise access token** | — | Your token from [readwise.io/access_token](https://readwise.io/access_token). A read-only token is fine. **Required.** |
 | **Tags to copy (comma-separated)** | _(empty)_ | Copy highlights carrying one of these tags (case-insensitive); if a SOURCE itself carries the tag, ALL of its highlights are copied. Empty = copy every highlight. Tip: start with a single tag (e.g. `science`) to see how it looks. Zotero papers follow the filter too: add the tag they carry in Readwise. |
-| **Apply highlight colors** | Off | On = each highlight's Readwise color (yellow / blue / pink / orange / green / purple) is applied as a Remnote highlight color. Off = highlights import as plain text. |
+| **Apply highlight colors** | Off | On = each highlight's Readwise color (yellow / blue / pink / orange / green / purple) is applied as a Remnote highlight color. Pink becomes red, because plugins can't set pink. Off = no colors. |
 | **Show each highlight's location** | Off | On = each NEW highlight ends with where it sits in its source: "p. 42" for a page, "loc. 1234" for a Kindle location, "12:34" for a podcast or video (sources that give no such place get nothing). Highlights already in Remnote are never edited, so they stay as they are. |
 | **Include Books / Articles / Tweets / Podcasts / Supplementals** | On (each) | Five toggles — include each Readwise category when syncing. Turn all five off and nothing syncs (the popup tells you so). *Supplementals* adds curated popular highlights to the **Supplements** section of the matching source, not a document of its own. |
 | **Make source docs Incremental** | Off | Enrol source documents into [Incremental Everything](https://github.com/bjsi/incremental-everything) (due today) — by default once per document, when it is first synced or (a Reader source you are still reading) when you archive it; see the next setting. A document you dismissed there is never enrolled again, and a *- Supplement* document never is. Requires that plugin running (otherwise nothing is enrolled, and the preview warns you). Enrolled docs join its queue when Incremental Everything next starts — or at once when you run its **Refresh IncRem Cache** command (recent versions; with an older one, reload it). |
@@ -214,5 +224,5 @@ by that author.
 > [!NOTE]
 > Every sync re-checks your **whole** Readwise library (the full export, plus a sweep of your Reader
 > documents for their locations, throttled to Readwise's rate limit — a few minutes for a big Reader
-> library). Already-synced items stay _Already in sync_ — nothing is ever re-imported or duplicated,
-> so applying a few rows at a time is always safe.
+> library). Already-synced items stay _Already in sync_, so you can apply a few rows at a time. Apply in one
+> Remnote window at a time: two at once could copy the same highlight twice.

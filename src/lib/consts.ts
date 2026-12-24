@@ -212,7 +212,7 @@ export const COLOR_MAP: Record<string, string> = {
  * ZOTERO PAPERS (REMINDERS.md R-025, 2026-12-23). Zotwise uploads mo's Zotero papers to Reader with
  * `#citekey=<percent-encoded citekey>` at the end of their link, and Remzot makes a page named exactly
  * like the citekey under `Zotero/Items`. A paper's highlights go on that page, under a "Readwise
- * Highlights" heading; nothing is created for it under `Readwise/`.
+ * Highlights" heading; nothing is kept for it under `Readwise/`.
  */
 export const PAPER = {
   /** Where Remzot keeps the papers' pages. Looked in directly, and nowhere else: many papers also have a
@@ -222,8 +222,10 @@ export const PAPER = {
   /** The heading's text. An untagged heading that already has this name is used, not doubled. */
   heading: 'Readwise Highlights',
   /** Labels, so that Reader's summary and mo's note don't read as the paper's own words. */
-  summaryLabel: 'Summary: ',
-  noteLabel: 'Note: ',
+  labels: { summary: 'Summary: ', note: 'Note: ' },
+  /** The bullet under `Readwise/` in which a page's heading or bullets are built before they are moved there.
+   *  Seen only while a sync writes, or after one was cut off by a closed tab. */
+  staging: 'Unfinished copy (safe to delete)',
 } as const;
 
 /**

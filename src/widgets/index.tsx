@@ -50,7 +50,8 @@ async function onActivate(plugin: ReactRNPlugin) {
     title: 'Apply highlight colors',
     description:
       "When ON, each highlight's Readwise color (yellow/blue/pink/orange/green/purple) is applied as a " +
-      'RemNote highlight color. When OFF (the default), highlights are imported as plain text.',
+      "RemNote highlight color. Pink becomes red, because plugins can't set pink. When OFF (the default), " +
+      'highlights come without colors.',
     defaultValue: false,
   });
 
@@ -102,7 +103,7 @@ async function onActivate(plugin: ReactRNPlugin) {
       'again unless a sync sees it out of the Archive and a later one sees it archived again. A document ' +
       'synced while "Make source docs Incremental" was off is enrolled only if a later sync sees it move ' +
       "into Reader's Archive. When OFF, every source is enrolled when it is created and again whenever " +
-      'it gains a new highlight. Either way, a "- Supplement" document is never enrolled.',
+      'it gains a new highlight. Either way, a "- Supplement" document is never enrolled, nor is a Zotero paper.',
     defaultValue: true,
   });
 
@@ -158,8 +159,9 @@ async function onActivate(plugin: ReactRNPlugin) {
       ],
     },
   });
-  // RemNote shows a powerup as a tag beside the rem. On this heading it says nothing, so hide that one tag
-  // and leave the user's own. If RemNote renames these classes, the tag merely shows again.
+  // RemNote shows a powerup as a tag beside the rem. On this heading it says nothing, so hide it. With a
+  // second tag RemNote writes "2 tags" instead, which this leaves alone, and so its list of them (looked at
+  // 2026-12-24). If RemNote renames these classes, the tag merely shows again.
   await plugin.app.registerCSS(
     PAPER_POWERUP,
     `[data-rem-tags~="${PAPER_POWERUP}"] .hierarchy-editor__tag-bar__tag:has(.rem-powerup-icon) { display: none; }`

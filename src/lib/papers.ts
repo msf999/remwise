@@ -8,15 +8,26 @@
  *    and the whole-paper note on top. The heading carries `PAPER_POWERUP`, whose hidden slots remember the
  *    paper's Readwise sources and what was copied, so a renamed page or a second upload is still recognised.
  *  - Every bullet ends in a 📌 link of its own, and is known by it wherever on the page it is.
+ *  - Once the paper is archived in Reader, the heading (not the page) is made Incremental, if that option is on
+ *    (mo, 2026-12-24). This file says which headings are due; `sync.ts` does it.
  *
  *  Add-only, like the rest of the sync. The plugin may delete only under `Readwise/`, so nothing is ever
  *  built on a paper's page: a new heading, or a new bullet for a heading that is there already, is finished
  *  under `Readwise/` and then moved in. Whatever fails before that can be deleted again. */
 import type { PluginRem, RNPlugin, RichTextInterface } from '@remnote/plugin-sdk';
-import { HIERARCHY, PAPER, PAPER_POWERUP, PAPER_SLOTS, PAPER_SUMMARY_MARK, paperNoteMark } from './consts';
+import {
+  HIERARCHY,
+  PAPER,
+  PAPER_INCREMENTAL_MARK,
+  PAPER_POWERUP,
+  PAPER_SLOTS,
+  PAPER_SUMMARY_MARK,
+  paperNoteMark,
+} from './consts';
 import type { SyncLog } from './log';
 import {
   addHighlight,
+  type DoneState,
   ensureRoot,
   errMsg,
   findPowerup,
@@ -216,7 +227,13 @@ export interface PaperSource {
   /** '' when its link has none any more, and only a heading still knows it for a paper. */
   citekey: string;
   eligible: ReadwiseHighlight[];
+  /** Whether it is archived in Reader. Left out when this run makes nothing Incremental. */
+  state?: DoneState;
 }
+
+/** Archived in Reader, and no other upload of it still being read. One that is gone from there doesn't count. */
+const isArchived = (papers: PaperSource[]): boolean =>
+  papers.some((p) => p.state === 'archived') && papers.every((p) => p.state === 'archived' || p.state === 'no-signal');
 
 /** A tagged heading, and the Readwise sources it remembers. */
 export interface PaperHeading {
@@ -246,6 +263,8 @@ export interface PaperEntry {
   highlights: ReadwiseHighlight[];
   /** Ledger entries for what is on the page already although the heading's own ledger lacks them. */
   found: string[];
+  /** The heading this row makes is made Incremental too. (For one that is there already: `papersToEnrol`.) */
+  makeIncremental: boolean;
 }
 
 /** A paper with highlights to copy but no page yet. */
@@ -260,8 +279,10 @@ export interface PapersPlan {
   papersWaiting: WaitingPaper[];
   /** RemNote found no `Zotero/Items`, so every paper waits. */
   paperItemsMissing: boolean;
-  /** Names of the pages that have everything. */
-  papersInSync: { id: string; name: string }[];
+  /** Papers that have everything. */
+  papersInSync: PaperEntry[];
+  /** Papers, with or without something to add, whose heading (`home`) is due to be made Incremental. */
+  papersToEnrol: PaperEntry[];
   /** Headings and bullets an interrupted apply left in the staging bullet, never moved to their page. */
   paperLeftovers: number;
 }
@@ -271,6 +292,7 @@ export const noPapers = (): PapersPlan => ({
   papersWaiting: [],
   paperItemsMissing: false,
   papersInSync: [],
+  papersToEnrol: [],
   paperLeftovers: 0,
 });
 
@@ -373,6 +395,7 @@ export async function planPapers(
       notes: [],
       highlights: [],
       found: [],
+      makeIncremental: false,
     };
     const ledger = await readAll(entry.headings, PAPER_SLOTS.syncedHighlightIds, log);
 
@@ -394,8 +417,12 @@ export async function planPapers(
       if (note && !(await isCopied(paperNoteMark(bookId)))) entry.notes.push({ bookId, text: note });
       for (const h of eligible) if (!(await isCopied(String(h.id)))) entry.highlights.push(h);
     }
+    if (isArchived(sources) && !ledger.has(PAPER_INCREMENTAL_MARK)) {
+      if (heading) plan.papersToEnrol.push(entry);
+      else entry.makeIncremental = true;
+    }
     if (entry.highlights.length || entry.summary || entry.notes.length) plan.toAddPapers.push(entry);
-    else plan.papersInSync.push({ id: `k:${entry.id}`, name: entry.name });
+    else plan.papersInSync.push(entry);
     await yieldToHost();
   }
   log?.log(
@@ -440,20 +467,27 @@ async function addLabelled(
   return rem;
 }
 
-/** Write a heading's hidden id lists, retrying once. This also tags it: a slot can't be there without its powerup. */
-async function remember(heading: PluginRem, bookIds: Set<string>, ledger: Set<string>): Promise<void> {
-  for (const [slot, ids] of [
-    [PAPER_SLOTS.bookIds, bookIds],
-    [PAPER_SLOTS.syncedHighlightIds, ledger],
-  ] as const) {
-    const write = (): Promise<void> => heading.setPowerupProperty(PAPER_POWERUP, slot, serializeLedger(ids));
-    try {
-      await write();
-    } catch {
-      await sleepMs(250);
-      await write();
-    }
+/** Write one of a heading's hidden id lists, retrying once. This also tags it: a slot can't be there without its
+ *  powerup. */
+async function writeIds(heading: PluginRem, slot: string, ids: Set<string>): Promise<void> {
+  const write = (): Promise<void> => heading.setPowerupProperty(PAPER_POWERUP, slot, serializeLedger(ids));
+  try {
+    await write();
+  } catch {
+    await sleepMs(250);
+    await write();
   }
+}
+
+async function remember(heading: PluginRem, bookIds: Set<string>, ledger: Set<string>): Promise<void> {
+  await writeIds(heading, PAPER_SLOTS.bookIds, bookIds);
+  await writeIds(heading, PAPER_SLOTS.syncedHighlightIds, ledger);
+}
+
+/** Record on a heading that it was made Incremental. */
+export async function rememberIncremental(heading: PluginRem, log?: SyncLog): Promise<void> {
+  const ledger = await readIds(heading, PAPER_SLOTS.syncedHighlightIds, log);
+  await writeIds(heading, PAPER_SLOTS.syncedHighlightIds, ledger.add(PAPER_INCREMENTAL_MARK));
 }
 
 /** Move a finished rem out of `Readwise/` to its place, and make sure that it went: into a rem that no longer
@@ -497,13 +531,14 @@ async function withStaging<T>(plugin: RNPlugin, build: (staging: PluginRem) => P
 
 /** Copy the ticked parts of one row to the paper's page. Throws when nothing could be written. `failed` counts
  *  single highlights (or a summary, or a note) that could not be, which the next sync offers again;
- *  `remembered` is false when the heading's memory could not be written (the 📌 links on the page stand in). */
+ *  `remembered` is false when the heading's memory could not be written (the 📌 links on the page stand in).
+ *  `heading` is what they are under now. */
 export async function applyPaper(
   plugin: RNPlugin,
   { entry, highlightIds, summary, noteBookIds }: PaperSelection,
   look: HighlightLook,
   log?: SyncLog
-): Promise<{ added: number; failed: number; remembered: boolean }> {
+): Promise<{ added: number; failed: number; remembered: boolean; heading?: PluginRem }> {
   // Everything is read again, and what the preview showed must still be so: the heading where it was, or the
   // page where it was and under the same name.
   const again = async (rem?: PluginRem): Promise<PluginRem | undefined> => rem && (await plugin.rem.findOne(rem._id));
@@ -601,15 +636,15 @@ export async function applyPaper(
     try {
       for (const mark of await readIds(heading, PAPER_SLOTS.syncedHighlightIds, log)) ledger.add(mark);
       await remember(heading, bookIds, ledger);
-      return { added, failed, remembered: true };
+      return { added, failed, remembered: true, heading };
     } catch (err) {
       log?.log('apply', `  ${entry.name}: what was copied could not be recorded (the next sync knows it by its links): ${errMsg(err)}`);
-      return { added, failed, remembered: false };
+      return { added, failed, remembered: false, heading };
     }
   }
 
   if (!todo.length) return { added, failed, remembered: true };
-  await withStaging(plugin, async (staging) => {
+  return withStaging(plugin, async (staging) => {
     const fresh = await plugin.rem.createRem();
     if (!fresh) throw new Error('createRem returned undefined for the heading');
     const made: PluginRem[] = [];
@@ -636,10 +671,10 @@ export async function applyPaper(
       const there = await home.getChildrenRem();
       if (there.some(isHeading)) throw new Error('another window has just added the heading — press Refresh');
       await moveTo(plugin, fresh, home, there.length); // the very end of the page, below everything there
+      return { added, failed, remembered: true, heading: fresh };
     } catch (err) {
       await discard([...made, fresh]);
       throw err;
     }
   });
-  return { added, failed, remembered: true };
 }

@@ -98,6 +98,7 @@ const INC_HINT = ' · will be made Incremental';
 const INC_REASON: Record<IncrementalReason, string> = {
   moved: 'moved to the Archive in Reader',
   first: 'not made Incremental at its first sync — retrying',
+  paper: `Zotero paper archived in Reader: its “${PAPER.heading}” heading`,
 };
 
 /** The tickable parts of a Zotero paper's row, in the order they stand on its page. */
@@ -381,7 +382,7 @@ export const ReadwiseSync = () => {
               `${supToAdd ? ` and ${supToAdd} supplement(s)` : ''} to add` +
               `${p.toMergeSupplementDocs.length ? `, ${p.toMergeSupplementDocs.length} supplement document(s) to fold in` : ''}` +
               `${p.toAddPapers.length ? `, ${p.toAddPapers.length} paper page(s) to add to` : ''}` +
-              `${p.toMakeIncremental.length ? `, ${p.toMakeIncremental.length} source(s) to make Incremental` : ''}.${waiting}`
+              `${p.toMakeIncremental.length ? `, ${p.toMakeIncremental.length} to make Incremental` : ''}.${waiting}`
           : p.fetchedSources === 0
             ? 'Readwise returned no sources for this account.'
             : p.matchingHighlights === 0
@@ -504,7 +505,7 @@ export const ReadwiseSync = () => {
           ? ` ${result.enrolFailed} document(s) couldn't be made Incremental — ` +
             (ctx.incMode === 'readerWhenArchived'
               ? 'Refresh offers them again.'
-              : 'each is enrolled when it next gains a highlight.')
+              : 'each is enrolled when it next gains a highlight, a Zotero paper after Refresh.')
           : '') +
         // Incremental Everything takes in a doc another plugin enrolled only when it next starts or on its own
         // command (Remzot's live test, 2026-11-30), so say how to see them in its queue now.
@@ -780,6 +781,7 @@ export const ReadwiseSync = () => {
                     <span style={{ color: '#6b7280', fontWeight: 400 }}>
                       · {clip(e.title)} (+{paperParts(e).length})
                       {e.place ? ` · its heading is in “${clip(e.place)}” now` : ''}
+                      {e.makeIncremental ? `${INC_HINT} (the heading)` : ''}
                     </span>
                     {mark(e.id)}
                   </div>
@@ -824,6 +826,8 @@ export const ReadwiseSync = () => {
               <div style={{ paddingLeft: 16, fontSize: 12, color: '#6b7280' }}>
                 Enrolled in Incremental Everything, due today, and offered only once. Untick one to leave it out: it
                 won't be offered again as long as its Location update, under Will update source, stays ticked.
+                {plan.toMakeIncremental.some((e) => e.reason === 'paper') &&
+                  ' A Zotero paper has no Location, so one you untick is offered again next time.'}
               </div>
               {plan.toMakeIncremental.map((e) => (
                 <div key={e.id} style={{ ...rowStyle, paddingLeft: 16 }}>

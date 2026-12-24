@@ -32,11 +32,13 @@ import {
   type PaperSource,
   planPapers,
   readPaperHeadings,
+  rememberIncremental,
   type WaitingPaper,
 } from './papers';
 import { firstHighlightDateParts, matchesCategoryFilter, matchesTagFilter, sourceMatchesTagFilter } from './readwiseApi';
 import {
   addHighlight,
+  type DoneState,
   ensureRoot,
   errMsg,
   findPowerup,
@@ -187,6 +189,8 @@ export interface KeptEntry {
  *                           row). Gaining content never enrols it, and a doc already archived when this
  *                           rule first sees it — the backlog — is never offered. The doc's stored
  *                           Location is the memory of where it was last time; see `StoredLocation`.
+ * A Zotero paper has no source doc: the heading on its page is enrolled, once, when the paper is archived
+ * in Reader — the same in both modes (mo, 2026-12-24).
  */
 export type IncrementalMode = 'off' | 'always' | 'readerWhenArchived';
 
@@ -196,8 +200,10 @@ export type IncrementalMode = 'off' | 'always' | 'readerWhenArchived';
  *  - `first` — its stored Location is still EMPTY although its first-sync rule says "enrol" (archived,
  *              or no "done" signal): that first-sync enrolment never happened — it failed, the apply
  *              was cut short, or the sweep could not place the doc then. The Location is written only
- *              once the enrolment is carried out, so this is how a failed one comes back. */
-export type IncrementalReason = 'moved' | 'first';
+ *              once the enrolment is carried out, so this is how a failed one comes back.
+ *  And, in either mode, why a Zotero paper's heading is:
+ *  - `paper` — the paper is archived in Reader, and the heading was never made Incremental for that. */
+export type IncrementalReason = 'moved' | 'first' | 'paper';
 
 /** What an existing doc's Location property says about where it was at the LAST sync. Only a readable,
  *  recognised value can make a move: a dangling reference or a failed read is "don't know", never a
@@ -221,22 +227,14 @@ const NON_ARCHIVE_LOCATIONS = new Set(
     .map(([, label]) => nameKey(label)) // a function declaration below — hoisted, so callable here
 );
 
-/** What this run knows about whether the user has finished a source. Mirrors the Location property:
- *  - `archived`  — in Reader's archive: done.
- *  - `reading`   — in Reader, anywhere else (inbox, later, shortlist, feed): not done yet.
- *  - `no-signal` — not in Reader (no `external_id`, or a COMPLETE sweep did not find it): Kindle and
- *                  other e-readers, tweets/podcasts saved elsewhere, supplementals, manual imports, a
- *                  Reader doc since deleted. Readwise has no "done" for these — the v2 export has no
- *                  finished/read field at all.
- *  - `unknown`   — a Reader source an INCOMPLETE sweep did not reach. Never read as done. */
-type DoneState = 'archived' | 'reading' | 'no-signal' | 'unknown';
-
 /** An EXISTING doc to enrol in Incremental Everything (`readerWhenArchived` mode only): it moved into
  *  the Archive since the last sync, or its first-sync enrolment never happened (`reason`) — and it is
  *  neither incremental nor dismissed in IE. The row also writes the doc's new Location (when that
  *  field is ticked on its update row), and only AFTER the enrolment succeeded: an enrolment that fails
  *  leaves the old Location, so the next sync sees the same move and offers it again. Unticking the row
- *  instead lets the update row record the move — "not this one", and it is not offered again. */
+ *  instead lets the update row record the move — "not this one", and it is not offered again.
+ *  Or the heading of a Zotero paper (`paper`, in either mode), which remembers by itself that it was done:
+ *  when it fails or is unticked nothing is recorded, and the next sync offers it again. */
 export interface IncrementalEntry {
   id: string; // `mi:<remId>`
   name: string;
@@ -244,8 +242,8 @@ export interface IncrementalEntry {
   reason: IncrementalReason;
   /** The Location label this row records once the enrolment is settled — the memory that uses the event
    *  up. Written by THIS row, whether or not the doc's update row (which stages the same change) is
-   *  ticked (review finding 4, 2026-11-25). */
-  location: string;
+   *  ticked (review finding 4, 2026-11-25). A paper's heading has none. */
+  location?: string;
 }
 
 /** The full set of changes a sync would make (add-only). */
@@ -259,10 +257,11 @@ export interface SyncPlan {
   /** Duplicate lookup rems a cross-device race created. Destructive, so it is a row like any other. */
   toFoldLookupDuplicates: LookupDuplicate[];
   /** Existing docs to enrol in Incremental Everything: moved into the Archive since the last sync, or
-   *  not enrolled at their first sync after all (see `IncrementalEntry`). */
+   *  not enrolled at their first sync after all; and the headings of archived Zotero papers (see
+   *  `IncrementalEntry`). */
   toMakeIncremental: IncrementalEntry[];
-  /** Zotero papers with something to add to their own pages (`papers.ts`). They get no source document, no
-   *  lookup entries and no Incremental Everything enrolment. */
+  /** Zotero papers with something to add to their own pages (`papers.ts`). They get no source document and no
+   *  lookup entries. */
   toAddPapers: PaperEntry[];
   /** Zotero papers with highlights to copy, but no page under `Zotero/Items` yet. */
   papersWaiting: WaitingPaper[];
@@ -278,7 +277,8 @@ export interface SyncPlan {
   incMode: IncrementalMode;
   /** Set only when "Make source docs Incremental" is ON but Incremental Everything is not running: how
    *  many docs this sync would have enrolled. Nothing is enrolled, and applying records their first sync
-   *  or their move into the Archive all the same, so they are not offered again — the popup warns. */
+   *  or their move into the Archive all the same, so they are not offered again — the popup warns.
+   *  Zotero papers aren't counted: nothing is recorded for them, so they are offered once IE runs. */
   incMissed?: number;
   alreadyInSync: KeptEntry[];
   fetchedSources: number;
@@ -310,16 +310,14 @@ interface ExistingSource {
   ledger: Set<string>;
 }
 
-/** Once-per-run inputs `enrolIncremental` needs, shared by the run's enrolments (`getIncSetup`). A First
- *  Added or Rotation write the running IE refuses clears its field, so it is not tried again that run. */
+/** Once-per-run inputs `enrolIncremental` needs, shared by the run's enrolments (`getIncSetup`). */
 interface IncSetup {
-  incParent: PluginRem | undefined;
-  /** IE's default, or the closest incremental parent's read as IE reads one (`parseInt`), within 0–100. */
-  priority: number;
-  /** Whether the running IE registers First Added (mo's fork does; the original IE doesn't). */
+  /** Whether the running IE registers First Added and Rotation (mo's fork does; the original IE doesn't).
+   *  False as well once it has refused one, so that it is not tried again that run. */
   firstAdded: boolean;
-  /** The Rotation to write, or undefined when the running IE registers no Rotation slot. */
-  rotation: string | undefined;
+  rotation: boolean;
+  /** Priority and Rotation by place (`inheritedIn`): '' for the source docs, a page's id for a paper's heading. */
+  inherited: Map<string, { priority: number; rotation: string }>;
   /** Set once today's daily doc has failed twice: later enrolments in the run ask once, without the wait,
    *  until one of them gets it. */
   dailyDocMissed: boolean;
@@ -1280,15 +1278,8 @@ async function todayDocRef(plugin: RNPlugin, retry = true): Promise<RichTextInte
 
 /**
  * What `enrolIncremental` needs, resolved once per run (memoized on ctx); null when the run's mode is
- * `off` or Incremental Everything isn't running — cached too, so the log says so once. The closest
- * incremental parent (`Sources`, else the `Readwise` root) passes on its priority, and its Rotation
- * unless that is "Default", as IE's getInitialPriority / getInitialRotation do. The priority is read as
- * IE reads one (`parseInt`: "35.5" → 35, "12abc" → 12; no number → IE's default) and kept within 0–100:
- * IE clamps its own, and the original IE's schema rejects a history marker outside that range, so the rem
- * drops out of its queue (mo's fork clamps one on read, since 2026-08-14). Until 2026-12-01 the parent's
- * text was written as it stood ("high" became the Priority). First Added and
- * Rotation are written only when the running IE registers them (`hasIeSlot`). Not followed: IE's own
- * enrolment also looks at CARD priorities (the rem's and its ancestors'), which Remwise doesn't.
+ * `off` or Incremental Everything isn't running — cached too, so the log says so once. First Added and
+ * Rotation are written only when the running IE registers them (`hasIeSlot`).
  */
 async function getIncSetup(plugin: RNPlugin, ctx: SyncContext, log?: SyncLog): Promise<IncSetup | null> {
   if (ctx.incSetup !== undefined) return ctx.incSetup;
@@ -1298,38 +1289,47 @@ async function getIncSetup(plugin: RNPlugin, ctx: SyncContext, log?: SyncLog): P
     if (!(await findPowerup(plugin, IE.powerup))) {
       log?.log('apply', 'Incremental Everything not installed or not enabled — skipped making sources incremental.');
     } else {
-      const sourcesRem = await findSourcesParent(plugin);
-      const rootRem = await plugin.rem.findByName([HIERARCHY.root], null);
-      let incParent: PluginRem | undefined;
-      if (sourcesRem && (await sourcesRem.hasPowerup(IE.powerup))) incParent = sourcesRem;
-      else if (rootRem && (await rootRem.hasPowerup(IE.powerup))) incParent = rootRem;
       const firstAdded = await hasIeSlot(plugin, IE.firstAddedSlot);
-      const hasRotation = await hasIeSlot(plugin, IE.rotationSlot);
-      let priority: number = IE.defaultPriority;
-      let inherited = false;
-      let rotation: string | undefined = hasRotation ? IE.defaultRotation : undefined;
-      if (incParent) {
-        const text = await readIeSlot(incParent, IE.prioritySlot);
-        const n = text ? parseInt(text, 10) : NaN;
-        if (Number.isFinite(n)) {
-          priority = Math.min(100, Math.max(0, n));
-          inherited = true;
-        }
-        if (hasRotation) {
-          const r = await readIeSlot(incParent, IE.rotationSlot);
-          if (r && r.toLowerCase() !== IE.defaultRotation.toLowerCase()) rotation = r;
-        }
-      }
-      setup = { incParent, priority, firstAdded, rotation, dailyDocMissed: false };
+      const rotation = await hasIeSlot(plugin, IE.rotationSlot);
+      setup = { firstAdded, rotation, inherited: new Map(), dailyDocMissed: false };
       log?.log(
         'apply',
-        `Incremental setup: parent=${incParent ? 'tagged' : 'none'}, priority=${priority}${inherited ? ' (inherited)' : ''}, ` +
-          `rotation=${rotation ?? '(no Rotation slot found)'}, first added=${firstAdded ? 'today' : '(no First Added slot found)'}.`
+        `Incremental setup: ${rotation ? 'a' : 'no'} Rotation slot found, ${firstAdded ? 'a' : 'no'} First Added slot found.`
       );
     }
   }
   ctx.incSetup = setup;
   return setup;
+}
+
+/**
+ * The priority and Rotation a rem starts with, by where it is: `place` is what a paper's heading is under
+ * (its page), and left out for a source doc, which is in `Readwise/Sources`. The closest incremental rem
+ * from there upwards passes on its priority, and its Rotation unless that is "Default", as IE's
+ * getInitialPriority / getInitialRotation do. The priority is read as IE reads one (`parseInt`: "35.5" →
+ * 35, "12abc" → 12; no number → IE's default) and kept within 0–100: IE clamps its own, and the original
+ * IE's schema rejects a history marker outside that range, so the rem drops out of its queue (mo's fork
+ * clamps one on read, since 2026-08-14). Until 2026-12-01 the parent's text was written as it stood
+ * ("high" became the Priority). Not followed: IE's own enrolment also looks at CARD priorities (the rem's
+ * and its ancestors'), which Remwise doesn't.
+ */
+async function inheritedIn(
+  plugin: RNPlugin,
+  place: PluginRem | undefined,
+  setup: IncSetup
+): Promise<{ priority: number; rotation: string }> {
+  const known = setup.inherited.get(place?._id ?? '');
+  if (known) return known;
+  let from = place ?? (await findSourcesParent(plugin)) ?? (await plugin.rem.findByName([HIERARCHY.root], null));
+  while (from && !(await from.hasPowerup(IE.powerup))) from = await from.getParentRem();
+  const priority = from ? parseInt(await readIeSlot(from, IE.prioritySlot), 10) : NaN;
+  const rotation = from && setup.rotation ? await readIeSlot(from, IE.rotationSlot) : '';
+  const inherited = {
+    priority: Number.isFinite(priority) ? Math.min(100, Math.max(0, priority)) : IE.defaultPriority,
+    rotation: rotation && rotation.toLowerCase() !== IE.defaultRotation.toLowerCase() ? rotation : IE.defaultRotation,
+  };
+  setup.inherited.set(place?._id ?? '', inherited);
+  return inherited;
 }
 
 /** Why a doc is not (re-)enrolled: it already is incremental, or the user DISMISSED it in IE — "finish
@@ -1347,12 +1347,31 @@ async function incrementalBlocker(rem: PluginRem): Promise<'incremental' | 'dism
 }
 
 /**
+ * Take the `incremental` powerup off again. On a paper's page `removePowerup` does nothing, without a word: it would
+ * delete the property rows too, and Remwise may delete only under Readwise/ (found live 2026-12-24). `removeTag`
+ * takes the tag alone; RemNote doesn't show the rows that stay, and the next enrolment fills them again.
+ */
+async function takeOffIncremental(plugin: RNPlugin, rem: PluginRem): Promise<void> {
+  await rem.removePowerup(IE.powerup);
+  if (!(await rem.hasPowerup(IE.powerup))) return;
+  const powerup = await findPowerup(plugin, IE.powerup);
+  if (powerup) await rem.removeTag(powerup._id);
+  if (await rem.hasPowerup(IE.powerup)) throw new Error('RemNote left it on');
+}
+
+/**
  * Enrol ONE doc in Incremental Everything. Returns true when it was enrolled, false when it needs no
  * enrolment (already incremental, or dismissed in IE — never re-enrolled, see `IE.dismissedPowerup`).
  * THROWS when it cannot be done, so a `toMakeIncremental` row can be marked failed; the ride-along on
- * create / add rows goes through `makeIncremental`, which swallows that.
+ * create / add rows goes through `makeIncremental`, which swallows that. `place`: see `inheritedIn`.
  */
-async function enrolIncremental(plugin: RNPlugin, rem: PluginRem, ctx: SyncContext, log?: SyncLog): Promise<boolean> {
+async function enrolIncremental(
+  plugin: RNPlugin,
+  rem: PluginRem,
+  ctx: SyncContext,
+  log?: SyncLog,
+  place?: PluginRem
+): Promise<boolean> {
   const blocker = await incrementalBlocker(rem);
   if (blocker === 'unreadable') throw new Error('could not read whether the doc is already incremental');
   if (blocker) {
@@ -1393,11 +1412,12 @@ async function enrolIncremental(plugin: RNPlugin, rem: PluginRem, ctx: SyncConte
     throw new Error("today's daily document could not be read, so the doc was not made incremental");
   }
   setup.dailyDocMissed = false;
-  await rem.addPowerup(IE.powerup);
+  const { priority, rotation } = await inheritedIn(plugin, place, setup);
   try {
+    await rem.addPowerup(IE.powerup); // in here too: a call can do its work and still report failure
     await rem.setPowerupProperty(IE.powerup, IE.nextRepDateSlot, dateRef);
     await rem.setPowerupProperty(IE.powerup, IE.originalIncDateSlot, dateRef);
-    await rem.setPowerupProperty(IE.powerup, IE.prioritySlot, [String(setup.priority)]);
+    await rem.setPowerupProperty(IE.powerup, IE.prioritySlot, [String(priority)]);
     // A check that cannot be made proves nothing either way, and the enrolment stands.
     let stuck = true;
     try {
@@ -1409,13 +1429,13 @@ async function enrolIncremental(plugin: RNPlugin, rem: PluginRem, ctx: SyncConte
     // The interval (0: the first review is today) and nextRepMs, the date IE falls back on when it can't
     // read the Next Rep Date reference — both in IE's own madeIncremental marker (fork and upstream).
     const now = Date.now();
-    const marker = { date: now, scheduled: now, eventType: 'madeIncremental', priority: setup.priority, interval: 0, nextRepMs: now };
+    const marker = { date: now, scheduled: now, eventType: 'madeIncremental', priority, interval: 0, nextRepMs: now };
     await rem.setPowerupProperty(IE.powerup, IE.repHistSlot, [JSON.stringify([marker])]);
   } catch (err) {
     // Undo, so the doc reads as not-incremental and comes back (a row next sync, or its next ride-along).
     // No marker is on the doc unless its own write was the one that failed.
     try {
-      await rem.removePowerup(IE.powerup);
+      await takeOffIncremental(plugin, rem);
     } catch (undoErr) {
       log?.log('apply', `  could NOT take the half-written Incremental powerup off again (${errMsg(undoErr)}) — remove it by hand so the doc is offered again.`);
     }
@@ -1435,33 +1455,53 @@ async function enrolIncremental(plugin: RNPlugin, rem: PluginRem, ctx: SyncConte
       log?.log('apply', `  First Added not written (${errMsg(err)}); not tried again this run.`);
     }
   }
-  if (setup.rotation !== undefined) {
+  if (setup.rotation) {
     try {
-      await rem.setPowerupProperty(IE.powerup, IE.rotationSlot, [setup.rotation]);
-      extras.push(`Rotation ${setup.rotation}`);
+      await rem.setPowerupProperty(IE.powerup, IE.rotationSlot, [rotation]);
+      extras.push(`Rotation ${rotation}`);
     } catch (err) {
-      setup.rotation = undefined;
+      setup.rotation = false;
       log?.log('apply', `  Rotation not written (${errMsg(err)}); not tried again this run.`);
     }
   }
-  log?.log('apply', `Made source incremental (priority ${setup.priority}${extras.length ? `, ${extras.join(', ')}` : ''}).`);
+  log?.log('apply', `Made incremental (priority ${priority}${extras.length ? `, ${extras.join(', ')}` : ''}).`);
   return true;
 }
 
-/** The ride-along form, for an add-highlights / add-supplements row (`always` mode) and a create in
- *  `always` mode: enrolment is secondary to what that row does, so a failure is logged and never fails
- *  the row; such a doc is retried the next time it gains a highlight, as it always was. (A create in
- *  `readerWhenArchived` mode calls `enrolIncremental` itself, holding the Location back until it has
- *  worked — see `createSourceDoc`.) A 'failed' one is counted for the completion toast (`enrolFailed`),
- *  since the row itself shows ✅ (review finding 6, 2026-11-25). */
+/** `enrolIncremental` for a Zotero paper's heading. The heading's own memory records it, as a source doc's
+ *  Location does: it is done once, so a heading taken out of Incremental Everything is not put back. */
+async function enrolPaperHeading(
+  plugin: RNPlugin,
+  heading: PluginRem,
+  ctx: SyncContext,
+  log?: SyncLog
+): Promise<boolean> {
+  const rem = await plugin.rem.findOne(heading._id); // where it is now
+  if (!rem || !(await rem.hasPowerup(PAPER_POWERUP)))
+    throw new Error('its heading has changed since the preview — press Refresh');
+  const enrolled = await enrolIncremental(plugin, rem, ctx, log, await rem.getParentRem());
+  await rememberIncremental(rem, log).catch((err) =>
+    log?.log('apply', `  enrolled, but its heading could not record it (${errMsg(err)}).`)
+  );
+  return enrolled;
+}
+
+/** The ride-along form, for an add-highlights / add-supplements row (`always` mode), a create in `always`
+ *  mode, and a paper's new heading: enrolment is secondary to what that row does, so a failure is logged
+ *  and never fails the row; such a doc is retried the next time it gains a highlight, as it always was, and
+ *  the heading gets a row of its own at the next sync. (A create in `readerWhenArchived` mode calls
+ *  `enrolIncremental` itself, holding the Location back until it has worked — see `createSourceDoc`.) A
+ *  'failed' one is counted for the completion toast (`enrolFailed`), since the row itself shows ✅ (review
+ *  finding 6, 2026-11-25). */
 async function makeIncremental(
   plugin: RNPlugin,
   rem: PluginRem,
   ctx: SyncContext,
-  log?: SyncLog
+  log?: SyncLog,
+  enrol = enrolIncremental
 ): Promise<'enrolled' | 'not-needed' | 'failed'> {
   try {
-    return (await enrolIncremental(plugin, rem, ctx, log)) ? 'enrolled' : 'not-needed';
+    return (await enrol(plugin, rem, ctx, log)) ? 'enrolled' : 'not-needed';
   } catch (err) {
     log?.log('apply', `Incremental-init failed (non-fatal): ${errMsg(err)}`);
     return 'failed';
@@ -1697,7 +1737,8 @@ export async function computeSyncPlan(
       paperCitekey(readerInfoOf(s, ctx)?.sourceUrl ?? '') ??
       (paperBookIds.has(String(s.user_book_id)) ? '' : undefined);
     if (citekey !== undefined) {
-      if (eligible.length) papers.push({ source: s, citekey, eligible });
+      const state = ctx.incMode === 'off' ? undefined : doneStateOf(s.external_id, ctx);
+      if (eligible.length) papers.push({ source: s, citekey, eligible, state });
       else if ((s.highlights ?? []).some((h) => !h.is_deleted)) {
         // The tags all of them carry, for the popup's suggestion. The filter ignores case and splits at commas.
         const tags = (s.book_tags ?? []).map((t) => t.name.trim().toLowerCase()).filter((t) => t && !t.includes(','));
@@ -2117,8 +2158,15 @@ export async function computeSyncPlan(
     papersError = errMsg(err);
   }
   if (papersError && papers.length) log?.log('plan', `ERROR: ${papers.length} Zotero paper(s) left out: ${papersError}`);
-  const { papersInSync, ...paperRows } = papersPlan;
-  alreadyInSync.push(...papersInSync);
+  const { papersInSync, papersToEnrol, ...paperRows } = papersPlan;
+  const enrolling = new Set<PaperEntry>();
+  for (const entry of papersToEnrol) {
+    // Incremental or dismissed already, or that can't be read: no row, and nothing recorded either.
+    if (await incrementalBlocker(entry.home)) continue;
+    toMakeIncremental.push({ id: `mi:${entry.home._id}`, name: entry.name, rem: entry.home, reason: 'paper' });
+    enrolling.add(entry);
+  }
+  for (const entry of papersInSync) if (!enrolling.has(entry)) alreadyInSync.push({ id: `k:${entry.id}`, name: entry.name });
 
   log?.log(
     'plan',
@@ -2128,8 +2176,9 @@ export async function computeSyncPlan(
       `${toAddSupplements.reduce((n, g) => n + g.highlights.length, 0)} supplement(s) to add, ` +
       `${toMergeSupplementDocs.length} supplement doc(s) to merge, ${toFoldLookupDuplicates.length} duplicate lookup rem(s), ` +
       `${toMakeIncremental.length} existing doc(s) to make incremental ` +
-      `(${toMakeIncremental.filter((e) => e.reason === 'moved').length} moved into the Archive), ` +
+      `(${toMakeIncremental.filter((e) => e.reason === 'moved').length} moved into the Archive, ${enrolling.size} heading(s) of papers), ` +
       `+${toCreateSources.filter((e) => e.makeIncremental).length} on create, ` +
+      `+${paperRows.toAddPapers.filter((e) => e.makeIncremental).length} new heading(s) of papers, ` +
       `+${new Set([...toAddHighlights, ...toAddSupplements].filter((e) => e.makeIncremental).map((e) => e.rem._id)).size} with new content, ` +
       `${alreadyInSync.length} in sync.` +
       (ieMissing ? ` Incremental Everything is not running: ${missed.size} doc(s) NOT enrolled that otherwise would be.` : '')
@@ -2525,12 +2574,13 @@ async function applyAddSupplements(
 
 /**
  * Apply the selection. Order: fold duplicate lookup rems → update sources → add highlights → add
- * supplements → add to papers' pages → create sources → merge supplement docs → make archived docs
- * incremental. Aborts up-front (zero changes) if a powerup it needs isn't registered (plugin not reloaded). Per-row `onItemDone`
- * for progress. `failed` counts ROWS that threw; `highlightsFailed` counts individual highlights that
- * failed inside an otherwise-successful row (left out of the ledger, so the next sync re-stages them);
- * `madeIncremental` counts every doc enrolled in Incremental Everything, ride-alongs included, and
- * `enrolFailed` the ride-along enrolments that failed inside a row that otherwise worked.
+ * supplements → add to papers' pages → create sources → merge supplement docs → make archived docs (and
+ * papers' headings) incremental. Aborts up-front (zero changes) if a powerup it needs isn't registered
+ * (plugin not reloaded). Per-row `onItemDone` for progress. `failed` counts ROWS that threw;
+ * `highlightsFailed` counts individual highlights that failed inside an otherwise-successful row (left out
+ * of the ledger, so the next sync re-stages them); `madeIncremental` counts every doc enrolled in
+ * Incremental Everything, ride-alongs included, and `enrolFailed` the ride-along enrolments that failed
+ * inside a row that otherwise worked.
  */
 export async function applySyncPlan(
   plugin: RNPlugin,
@@ -2682,11 +2732,13 @@ export async function applySyncPlan(
 
   for (const picked of selection.toAddPapers ?? []) {
     try {
-      const { added, failed: hlFailed, remembered } = await applyPaper(plugin, picked, lookOf(ctx), log);
+      const { added, failed: hlFailed, remembered, heading } = await applyPaper(plugin, picked, lookOf(ctx), log);
       addedToPapers += added;
       highlightsFailed += hlFailed;
       if (added) paperPages += 1;
       if (!remembered) failed += 1;
+      if (added && heading && picked.entry.makeIncremental)
+        countEnrolment(await makeIncremental(plugin, heading, ctx, log, enrolPaperHeading));
       onItemDone(picked.entry.id, remembered && !hlFailed);
     } catch (err) {
       failed += 1;
@@ -2734,21 +2786,28 @@ export async function applySyncPlan(
   // Everything queue complete, with this run's highlights. Its new Location — held back from its update
   // row, above — is written only once the enrolment is settled (done, or not needed: already
   // incremental or dismissed), so a failed enrolment leaves the old one and the next sync offers the
-  // same move again. `?? []` keeps a caller that predates this field (the test suite's selection
-  // builders) working.
+  // same move again. (A paper's heading remembers it itself: `enrolPaperHeading`.) `?? []` keeps a caller
+  // that predates this field (the test suite's selection builders) working.
   for (const entry of selection.toMakeIncremental ?? []) {
     const held = heldLocation.get(entry.rem._id);
     try {
       log?.log(
         'apply',
-        `Making "${entry.name}" incremental (${entry.reason === 'moved' ? 'moved into the Archive' : 'not enrolled at its first sync'}).`
+        `Making "${entry.name}" incremental (${
+          entry.reason === 'moved'
+            ? 'moved into the Archive'
+            : entry.reason === 'first'
+              ? 'not enrolled at its first sync'
+              : 'the heading on its page: the paper is archived'
+        }).`
       );
-      if (await enrolIncremental(plugin, entry.rem, ctx, log)) madeIncremental += 1;
+      const enrol = entry.reason === 'paper' ? enrolPaperHeading : enrolIncremental;
+      if (await enrol(plugin, entry.rem, ctx, log)) madeIncremental += 1;
     } catch (err) {
       failed += 1;
       log?.log(
         'apply',
-        `MAKE-INCREMENTAL FAILED for ${entry.name}: ${errMsg(err)} — its Location was left as it was, so the next sync offers it again.`
+        `MAKE-INCREMENTAL FAILED for ${entry.name}: ${errMsg(err)} — nothing was recorded, so the next sync offers it again.`
       );
       onItemDone(entry.id, false);
       if (held?.alone) {
@@ -2766,7 +2825,7 @@ export async function applySyncPlan(
     // the Location is the memory, and an enrolled doc whose move stayed unrecorded would come back once
     // taken out of IE (review finding 4, 2026-11-25).
     try {
-      await writeLocation(plugin, ctx, entry.rem, entry.location);
+      if (entry.location !== undefined) await writeLocation(plugin, ctx, entry.rem, entry.location);
       if (held?.alone) {
         updated += 1;
         onItemDone(held.entry.id, true);

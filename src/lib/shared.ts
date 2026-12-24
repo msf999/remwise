@@ -81,6 +81,16 @@ export async function findPowerup(plugin: RNPlugin, code: string): Promise<Plugi
   }
 }
 
+/** What this run knows about whether the user has finished a source. Mirrors the Location property:
+ *  - `archived`  — in Reader's archive: done.
+ *  - `reading`   — in Reader, anywhere else (inbox, later, shortlist, feed): not done yet.
+ *  - `no-signal` — not in Reader (no `external_id`, or a COMPLETE sweep did not find it): Kindle and
+ *                  other e-readers, tweets/podcasts saved elsewhere, supplementals, manual imports, a
+ *                  Reader doc since deleted. Readwise has no "done" for these — the v2 export has no
+ *                  finished/read field at all.
+ *  - `unknown`   — a Reader source an INCOMPLETE sweep did not reach. Never read as done. */
+export type DoneState = 'archived' | 'reading' | 'no-signal' | 'unknown';
+
 // ───────────────────────── Ledger ─────────────────────────
 
 /** Parse the synced-highlight-ids ledger. Missing/blank → empty Set (silently — a fresh doc has none);

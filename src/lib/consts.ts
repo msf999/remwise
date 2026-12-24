@@ -13,7 +13,9 @@ export const SETTINGS = {
   showLocation: 'readwise-show-highlight-location',
   /**
    * When ON, enrol source docs in Incremental Everything — WHEN is decided by `readerOnlyWhenArchived`.
-   * (The id predates that option, when "on create" was the only behaviour; ids are permanent.)
+   * (The id predates that option, when "on create" was the only behaviour; ids are permanent.) A Zotero
+   * paper has no source doc: the heading on its page is enrolled, once, when the paper is archived in
+   * Reader, whatever `readerOnlyWhenArchived` says (mo, 2026-12-24).
    */
   initIncremental: 'init-incremental-on-create',
   /**
@@ -246,6 +248,9 @@ export const PAPER_SLOTS = {
 export const PAPER_SUMMARY_MARK = 'summary';
 /** Ledger entry for one source's whole-paper note. Copied once per SOURCE: each upload has its own note. */
 export const paperNoteMark = (bookId: number): string => `note:${bookId}`;
+/** Ledger entry for "this heading was made Incremental". Done once: one that is taken out of Incremental
+ *  Everything later is not put back. */
+export const PAPER_INCREMENTAL_MARK = 'incremental';
 
 /** Widget file name (matches src/widgets/readwise_sync.tsx). */
 export const SYNC_WIDGET = 'readwise_sync';

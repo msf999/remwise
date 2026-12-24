@@ -82,7 +82,8 @@ async function onActivate(plugin: ReactRNPlugin) {
     description:
       'When ON, Remwise enrols source documents into the Incremental Everything plugin (due today). By ' +
       'default (see the next setting) each source is enrolled once: when it is first synced, or — a ' +
-      'source you are still reading in Readwise Reader — when you archive it there. Requires that plugin ' +
+      'source you are still reading in Readwise Reader — when you archive it there. For a Zotero paper it is ' +
+      'the "Readwise Highlights" heading on its page, once you have archived the paper. Requires that plugin ' +
       'installed and running; otherwise nothing is enrolled, and the sync preview warns you. A document ' +
       'you dismissed in Incremental Everything is never enrolled again. NOTE: Incremental Everything takes ' +
       'newly-enrolled docs into its queue when it next starts — or at once when you run its "Refresh ' +
@@ -103,7 +104,8 @@ async function onActivate(plugin: ReactRNPlugin) {
       'again unless a sync sees it out of the Archive and a later one sees it archived again. A document ' +
       'synced while "Make source docs Incremental" was off is enrolled only if a later sync sees it move ' +
       "into Reader's Archive. When OFF, every source is enrolled when it is created and again whenever " +
-      'it gains a new highlight. Either way, a "- Supplement" document is never enrolled, nor is a Zotero paper.',
+      'it gains a new highlight. Either way, a "- Supplement" document is never enrolled, and a Zotero ' +
+      'paper only once it is archived.',
     defaultValue: true,
   });
 

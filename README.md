@@ -87,9 +87,10 @@ the one [Remzot](https://github.com/msf999/remzot) makes under `Zotero/Items`, a
 - **An interrupted sync leaves nothing half-written on the page.** If you close Remnote in the middle, the
   unfinished part stays under `Readwise/`, in a bullet named **Unfinished copy (safe to delete)**, and the
   next sync offers it again from the start.
-- Papers get no properties and no Author, Category, Location or Date entry, and Remwise never enrols them
-  in Incremental Everything. They do follow the tag filter and the *Include Articles* setting; when the
-  filter leaves a paper out, the preview says so.
+- **Incremental Everything**, if you use it: once you have archived the paper in Reader, its **Readwise
+  Highlights** heading is made Incremental, not the page; see the next section.
+- Papers get no properties of Remwise's and no Author, Category, Location or Date entry. They do follow the tag
+  filter and the *Include Articles* setting; when the filter leaves a paper out, the preview says so.
 - A document that version 0.7.1 or older made for a paper stays in `Readwise/Sources`, without new highlights.
 
 ### Incremental Everything (optional)
@@ -109,6 +110,12 @@ document**, when Remwise sees you have finished it:
   synced while the option was off is enrolled only if a later sync sees it move into Reader's Archive.
   A document you **dismissed** in Incremental Everything is never enrolled again, and a *- Supplement*
   holding document is never enrolled at all.
+- **A Zotero paper** has no document of its own: the **Readwise Highlights** heading on its page is enrolled, once,
+  when the paper is archived in Reader (every copy of it that has highlights, if you uploaded it more than once),
+  whatever the *…only once archived* setting says. It starts with the priority of the page, if the page is
+  Incremental itself. The preview says so on the paper's row, or lists the heading under *Will make Incremental*
+  when it is there already; one you untick there is offered again at the next sync. A heading you take out of
+  Incremental Everything is not put back.
 
 Remwise remembers where each document was through its **Location** property, which it updates only once
 an enrolment has worked — so a failed one is retried on the next sync. The preview marks every create
@@ -218,8 +225,8 @@ by that author.
 | **Apply highlight colors** | Off | On = each highlight's Readwise color (yellow / blue / pink / orange / green / purple) is applied as a Remnote highlight color. Pink becomes red, because plugins can't set pink. Off = no colors. |
 | **Show each highlight's location** | Off | On = each NEW highlight ends with where it sits in its source: "p. 42" for a page, "loc. 1234" for a Kindle location, "12:34" for a podcast or video (sources that give no such place get nothing). Highlights already in Remnote are never edited, so they stay as they are. |
 | **Include Books / Articles / Tweets / Podcasts / Supplementals** | On (each) | Five toggles — include each Readwise category when syncing. Turn all five off and nothing syncs (the popup tells you so). *Supplementals* adds curated popular highlights to the **Supplements** section of the matching source, not a document of its own. |
-| **Make source docs Incremental** | Off | Enrol source documents into [Incremental Everything](https://github.com/bjsi/incremental-everything) (due today) — by default once per document, when it is first synced or (a Reader source you are still reading) when you archive it; see the next setting. A document you dismissed there is never enrolled again, and a *- Supplement* document never is. Requires that plugin running (otherwise nothing is enrolled, and the preview warns you). Enrolled docs join its queue when Incremental Everything next starts — or at once when you run its **Refresh IncRem Cache** command (recent versions; with an older one, reload it). |
-| **…Reader sources only once archived (done)** | On | On = each source is enrolled once: a Readwise Reader source when you have archived it there (at its first sync if it already is, else at the first sync after you archive it — listed under *Will make Incremental* in the preview); every other source, which has no "done" signal, at its first sync. A document taken out of Incremental Everything is not put back unless a sync sees it out of the Archive and you then archive it again, and a document synced while the option was off is enrolled only if a later sync sees it move into the Archive. Off = the original rule: every source when it is created, and again whenever it gains a new highlight. |
+| **Make source docs Incremental** | Off | Enrol source documents into [Incremental Everything](https://github.com/bjsi/incremental-everything) (due today) — by default once per document, when it is first synced or (a Reader source you are still reading) when you archive it; see the next setting. A document you dismissed there is never enrolled again, and a *- Supplement* document never is. For a Zotero paper it is the **Readwise Highlights** heading on its page, once the paper is archived in Reader. Requires that plugin running (otherwise nothing is enrolled, and the preview warns you). Enrolled docs join its queue when Incremental Everything next starts — or at once when you run its **Refresh IncRem Cache** command (recent versions; with an older one, reload it). |
+| **…Reader sources only once archived (done)** | On | On = each source is enrolled once: a Readwise Reader source when you have archived it there (at its first sync if it already is, else at the first sync after you archive it — listed under *Will make Incremental* in the preview); every other source, which has no "done" signal, at its first sync. A document taken out of Incremental Everything is not put back unless a sync sees it out of the Archive and you then archive it again, and a document synced while the option was off is enrolled only if a later sync sees it move into the Archive. Off = the original rule: every source when it is created, and again whenever it gains a new highlight. Zotero papers wait for the Archive either way. |
 
 > [!NOTE]
 > Every sync re-checks your **whole** Readwise library (the full export, plus a sweep of your Reader

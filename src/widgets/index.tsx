@@ -24,6 +24,7 @@ import * as papers from '../lib/papers';
 import * as api from '../lib/readwiseApi';
 import * as shared from '../lib/shared';
 import * as sync from '../lib/sync';
+import * as text from '../lib/text';
 
 async function onActivate(plugin: ReactRNPlugin) {
   // ── Settings ──────────────────────────────────────────────────────────────
@@ -200,7 +201,7 @@ async function onActivate(plugin: ReactRNPlugin) {
   // so it cannot change how the plugin behaves.
   try {
     if (typeof location !== 'undefined' && location.hostname === 'localhost') {
-      (globalThis as unknown as Record<string, unknown>).__remwise = { plugin, sync, papers, shared, api, consts };
+      (globalThis as unknown as Record<string, unknown>).__remwise = { plugin, sync, papers, shared, text, api, consts };
     }
   } catch {
     /* a test hook must never break activation */

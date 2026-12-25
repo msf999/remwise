@@ -4,6 +4,7 @@ import { PORTAL_TYPE, RemType, type PluginRem, type RNPlugin, type RichTextInter
 import { HIERARCHY } from './consts';
 import type { SyncLog } from './log';
 import { colorFormat, highlightLocationLabel } from './readwiseApi';
+import { markdownText } from './text';
 import type { ReadwiseHighlight } from './types/readwise';
 
 export const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -127,7 +128,7 @@ export interface HighlightLook {
 
 /** Create one highlight bullet and return it: its text (color-formatted when `look.colors`, followed by its
  *  location when `look.location`), with an optional note child. Text and note go through `asText`, a paper's
- *  own rules; without it RemNote's Markdown parser reads the text and the note stays as it was typed. The rich
+ *  own rules; without it the text goes through `markdownText` and the note stays as it was typed. The rich
  *  text is built BEFORE the rem exists (a parse failure leaves nothing behind), the rem is parented FIRST
  *  (under the Readwise root it is removable), and any failure after that removes the partial bullet again —
  *  the highlight isn't ledgered, so the next run re-adds it cleanly instead of duplicating it. */
@@ -141,7 +142,7 @@ export async function addHighlight(
   asText?: (text: string) => RichTextInterface
 ): Promise<PluginRem> {
   const text = (h.text ?? '').trim() || '(empty highlight)';
-  let rt = asText ? asText(text) : await plugin.richText.parseFromMarkdown(text);
+  let rt = asText ? asText(text) : await markdownText(plugin, text);
   const fmt = look.colors ? colorFormat(h.color) : undefined;
   if (fmt) {
     // Colour is decoration: if the host rejects the format name (it validates more strictly than the

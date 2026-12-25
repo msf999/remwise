@@ -50,6 +50,9 @@ as properties, with its highlights as bullets beneath it.
   applied as a Remnote highlight, if you turn that setting on), a trailing **📌 pin** linking back to
   the highlight on Readwise, and a **note child bullet** when the highlight has a note. A source's
   summary / document note is written into the body once, on creation.
+- **Text that reads as it does in Readwise.** Bold, italics, code, equations, links and pictures come along, and
+  signs that Remnote would turn into a flashcard or a reference to another Rem (`::`, `→`, `[[…]]`) stay plain
+  signs.
 - **Rich source metadata** as properties — **Author**, **Category**, **Location**, **Link**,
   **Readwise**, **Cover**. Author / Category / Location are **references** into deduped lookup docs
   (`Readwise/Authors`, `/Categories`, `/Locations`) so you can click through and see everything filed

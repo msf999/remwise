@@ -20,7 +20,7 @@ as properties, with its highlights as bullets beneath it.
 > deletes do **not** propagate, and nothing of yours in Remnote is ever removed. The only deletions are
 > Remwise's own: housekeeping you can untick in the preview (an emptied supplement document once its
 > highlights have moved into the book, or one of two Author / Category / Location / Date entries with the same
-> name, never one that you gave a back side, a tag or an alias), and its own half-finished work when a write
+> name, never one that you gave a cloze, a back side, a tag or an alias, or use as a tag), and its own half-finished work when a write
 > fails (a document it was still creating, or a highlight bullet it had only half written). It can delete only
 > under `Readwise/`, never on a Zotero paper's page.
 
@@ -41,9 +41,11 @@ as properties, with its highlights as bullets beneath it.
   author is visible on a flashcard's source in the queue. Sources with no author keep just the title.
 - **Supplemental highlights** (Readwise's curated popular highlights for a book) are *not* a separate
   document: they live under a **Supplements** heading inside the book's own document, matched by title
-  and author. New ones are added at the bottom of that section. If the book itself isn't in Remnote yet,
-  they're kept in a `… - Supplement` document instead of being dropped, and folded into the book
-  automatically once it arrives.
+  and author (an author written another way round still counts, and so does the audiobook). New ones are added
+  at the bottom of that section. If the book itself isn't in Remnote yet, they're kept in a `… - Supplement`
+  document instead of being dropped, and folded into the book once it arrives. The **Tags** you gave that
+  document go along, and references to it lead to the book. With another tag, an alias, a source or a back
+  side of yours on it, or used as a tag, it stays, and its row shows ❌.
 - **Tag-filtered import.** Set a comma-separated tag filter and Remwise copies only highlights carrying
   one of those tags — **or**, if a whole *source* carries the tag in Readwise, all of its highlights.
   Leave the filter empty to copy everything.
@@ -54,16 +56,23 @@ as properties, with its highlights as bullets beneath it.
 - **Text that reads as it does in Readwise.** Bold, italics, code, equations, links and pictures come along, and
   signs that Remnote would turn into a flashcard or a reference to another Rem (`::`, `→`, `[[…]]`) stay plain
   signs.
-- **Rich source metadata** as properties — **Author**, **Category**, **Location**, **Link**,
-  **Readwise**, **Cover**. Author / Category / Location are **references** into deduped lookup docs
-  (`Readwise/Authors`, `/Categories`, `/Locations`) so you can click through and see everything filed
+- **What you delete stays deleted, and what you move stays yours.** A highlight that stands anywhere in its
+  document, by its 📌, isn't copied again. If you delete a source's whole document, the preview lists that
+  source, but unticked: tick it to start over. (Remwise remembers its documents since version 0.8.0. A source whose
+  document you deleted before your first sync with that is still offered as new: let it be made once more, and
+  delete it again.) If you move its highlights into another document first (two editions of a book, say), nothing is
+  listed.
+- **Rich source metadata** as properties — **Author**, **Category**, **Date**, **Location**, **Link**,
+  **Readwise**, **Cover**. Author / Category / Date / Location are **references** into deduped lookup docs
+  (`Readwise/Authors`, `/Categories`, `/Dates`, `/Locations`) so you can click through and see everything filed
   under each. Plus an empty **Tags** multi-select that's yours to fill.
 - **Reader inbox/archive location** via the Readwise Reader API — each source shows where it lives in
   Reader (Inbox / Later / Shortlist / Archive / Feed), kept up to date even when a source only *moves*
   without gaining highlights.
 - **Per-source metadata kept in sync.** If an author / category / location / link or the title changes
   in Readwise, the preview offers an opt-out *Will update source* row. It also offers to repair a
-  property that broke inside Remnote (for example one showing "Loading").
+  property that broke inside Remnote (for example one showing "Loading"). It goes by Readwise: after you rename a
+  document or an author in Remnote, every preview offers the name from Readwise again. Untick it to keep yours.
 - **Smart, collision-proof titles.** Sources that share an author and title are disambiguated
   symmetrically (`Author - Title` → `Author - Title — Category` → `… — Category — [id]`), so they never
   clash.
@@ -137,8 +146,8 @@ The **Sync Readwise** popup never changes anything until you say so. **Get from 
 library and shows the plan grouped into collapsible, selectable categories — *Will create (sources)*
 (grouped by category), *Will update source*, *Will add highlights*, *Will add supplements*, *Will make
 Incremental*, *Will add to Zotero papers*, *Will merge supplement documents into their source*, *Will fold
-duplicate Author / Category / Location / Date rems*, and the read-only *Zotero papers waiting for their page* and
-*Already in sync* — each shown only when it has something in it, with per-row and select-all checkboxes, a live fetch progress bar, then per-item
+duplicate Author / Category / Location / Date rems*, *Not ticked: you deleted or moved their documents*, and the
+read-only *Zotero papers waiting for their page* and *Already in sync* — each shown only when it has something in it, with per-row and select-all checkboxes, a live fetch progress bar, then per-item
 ✅/❌ and a completion toast. A collapsible **Log** box (with a copy button) shows the full diagnostic
 log.
 
@@ -186,12 +195,12 @@ properties at the top of the document:
 | --- | --- |
 | **Author** | → reference into `Readwise/Authors` |
 | **Category** | → reference into `Readwise/Categories` (Books / Articles / Tweets / Podcasts / Supplementals) |
-| **Date** | the day of the source's FIRST highlight, as a path of three references into `Readwise/Dates` (‹2024›-‹05›-‹17›): click the year, month or day to see every source from it. Set once; a source with no dated highlight has none |
+| **Date** | the day of the source's FIRST highlight, as a path of three references into `Readwise/Dates` (‹2024›-‹05›-‹17›): click the year, month or day to see every source from it. For highlights without a time, such as Readwise's popular ones, it is the day Readwise got them. Set once |
 | **Location** | → reference into `Readwise/Locations` — the Reader location (Inbox / Later / Shortlist / Archive / Feed), or _Not in Reader_. (Left blank if the Reader sweep couldn't finish that run — the popup warns you, and the next sync that reaches the document fills it in — and, with Incremental Everything enrolment on, until a new document's enrolment has worked.) |
 | **Link** | the source's URL, as a clickable link |
-| **Readwise** | a link to the source on Readwise |
+| **Readwise** | a link to the source on Readwise, and for a Reader document one to Reader |
 | **Cover** | the source's cover image |
-| **Tags** | _yours to edit_ — an empty multi-select Remwise never touches |
+| **Tags** | _yours to edit_ — an empty multi-select. Remwise only touches it to carry the tags of a `… - Supplement` document over to its book |
 
 Beneath the properties sit the source's summary / document note (written once, on creation), then its
 **highlights** (each a plain bullet: the highlighted text + a 📌 link back to Readwise + an optional
@@ -213,6 +222,8 @@ by that author.
 
 ## Setup — connecting your Readwise account
 
+0. **Install** it from [remnote.com/plugins/remwise-mo](https://www.remnote.com/plugins/remwise-mo): it isn't listed
+   in Remnote's plugin marketplace, so a search there doesn't find it.
 1. Open **[readwise.io/access_token](https://readwise.io/access_token)** (signed in to Readwise) and
    copy your **access token**. A read-only token is fine — Remwise only ever *reads* from Readwise.
 2. In Remnote, open the plugin's settings (**Settings → Plugin Settings**, the **Remwise** section) and
@@ -221,8 +232,10 @@ by that author.
 3. **Type `/` anywhere** and run **Remwise: Sync Readwise** (or use the quick code `rw`) to open the
    popup → **Get from Readwise** to preview, then **Apply changes** for the rows you tick.
 
-> Remwise **checks your token as soon as the popup opens**, telling you if it's missing or invalid — so
-> nothing fails mid-fetch.
+> Remwise **checks your token as soon as the popup opens**, telling you if it's missing or invalid.
+
+> After an **update**, switch Remwise off and on in **Settings → Plugins** and reload Remnote: until then it can go on
+> with the old version. The first lines of the **Log** in the popup say which one ran.
 
 ## Settings
 
@@ -230,7 +243,7 @@ by that author.
 | --- | --- | --- |
 | **Readwise access token** | — | Your token from [readwise.io/access_token](https://readwise.io/access_token). A read-only token is fine. **Required.** |
 | **Tags to copy (comma-separated)** | _(empty)_ | Copy highlights carrying one of these tags (case-insensitive); if a SOURCE itself carries the tag, ALL of its highlights are copied. Empty = copy every highlight. Tip: start with a single tag (e.g. `science`) to see how it looks. Zotero papers follow the filter too: add the tag they carry in Readwise. |
-| **Apply highlight colors** | Off | On = each highlight's Readwise color (yellow / blue / pink / orange / green / purple) is applied as a Remnote highlight color. Pink becomes red, because plugins can't set pink. Off = no colors. |
+| **Apply highlight colors** | Off | On = each NEW highlight's Readwise color (yellow / blue / pink / orange / green / purple) is applied as a Remnote highlight color. Pink becomes red, because plugins can't set pink. Highlights already in Remnote are never edited, so they stay as they are. Off = no colors. |
 | **Show each highlight's location** | Off | On = each NEW highlight ends with where it sits in its source: "p. 42" for a page, "loc. 1234" for a Kindle location, "12:34" for a podcast or video (sources that give no such place get nothing). Highlights already in Remnote are never edited, so they stay as they are. |
 | **Include Books / Articles / Tweets / Podcasts / Supplementals** | On (each) | Five toggles — include each Readwise category when syncing. Turn all five off and nothing syncs (the popup tells you so). *Supplementals* adds curated popular highlights to the **Supplements** section of the matching source, not a document of its own. |
 | **Make source docs Incremental** | Off | Enrol source documents into [Incremental Everything](https://github.com/bjsi/incremental-everything) (due today) — by default once per document, when it is first synced or (a Reader source you are still reading) when you archive it; see the next setting. A document you dismissed there is never enrolled again, and a *- Supplement* document never is. For a Zotero paper it is the **Readwise Highlights** heading on its page, once the paper is archived in Reader. Requires that plugin running (otherwise nothing is enrolled, and the preview warns you). Enrolled docs join its queue when Incremental Everything next starts — or at once when you run its **Refresh IncRem Cache** command (recent versions; with an older one, reload it). |
@@ -239,5 +252,8 @@ by that author.
 > [!NOTE]
 > Every sync re-checks your **whole** Readwise library (the full export, plus a sweep of your Reader
 > documents for their locations, throttled to Readwise's rate limit — a few minutes for a big Reader
-> library). Already-synced items stay _Already in sync_, so you can apply a few rows at a time. Apply in one
-> Remnote window at a time: two at once could copy the same highlight twice.
+> library). Already-synced items stay _Already in sync_, so you can apply a few rows at a time. A preview that
+> has been open for a while is fine too: a row whose document has been deleted, or made elsewhere, since then
+> fails, and **Refresh** puts it right. Apply in one Remnote window at a time, though: two at the same moment could
+> make a document twice. Keep the folders' names and places (`Readwise` at the top level, `Sources` in it): when
+> Remwise can't find them, it stops instead of importing everything again.

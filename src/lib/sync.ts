@@ -1,12 +1,13 @@
 /** Add-only sync: copy tagged Readwise highlights into `Readwise / Sources` and keep source metadata
  *  fresh. Highlights are plain bullets (dedup via a per-source ledger); sources have a powerup with
  *  metadata + a hidden ledger. Adapted from the Zot2Rem sync engine. */
-import type { PluginRem, RNPlugin, RichTextInterface } from '@remnote/plugin-sdk';
+import { type PluginRem, RemType, type RNPlugin, type RichTextInterface } from '@remnote/plugin-sdk';
 import {
   AUTHOR_TITLE_SEP,
   CATEGORY_LABEL,
   type Category,
   DISAMBIG_SEP,
+  SOURCES_HERE_KEY,
   HIERARCHY,
   IE,
   LOCATION_LABEL,
@@ -23,6 +24,7 @@ import {
 } from './consts';
 import {
   applyPaper,
+  marksOn,
   noPapers,
   PAPER_POWERUP_MISSING,
   paperCitekey,
@@ -43,9 +45,11 @@ import {
   errMsg,
   findPowerup,
   type HighlightLook,
+  isReferencesPortal,
   isStructuralRem,
   LEDGER_CHECKPOINT,
   nameKey,
+  notRegistered,
   parseLedger,
   remName,
   serializeLedger,
@@ -73,10 +77,19 @@ const displayBase = (title: string, author: string): string => {
 const isSupplemental = (s: ReadwiseSource): boolean =>
   (s.category ?? '').trim().toLowerCase() === SUPPLEMENTAL_CATEGORY;
 
-/** Join key for matching a supplemental to its main source: normalised title + author. */
-const titleAuthorKey = (title: string, author: string): string =>
-  `${nameKey(title).toLowerCase()}\u0000${nameKey(author).toLowerCase()}`;
+const isBookCategory = (category?: string | null): boolean => (category ?? '').trim().toLowerCase() === 'books';
+/** Join key for matching a supplemental to its main source by title. */
 const titleOnlyKey = (title: string): string => nameKey(title).toLowerCase();
+/** The names in an author's line, or the words of a title. */
+const wordsOf = (text: string): string[] => (nameKey(text).toLowerCase().match(/\p{L}{3,}/gu) ?? []).filter((w) => w !== 'the' && w !== 'and');
+/** Whether a source with a supplemental's title can be its book although the author reads differently: they have a name in common ("Rovelli,
+ *  Carlo"), or it is an audiobook, whose author is the name of the show (the title once more, or "Audiobooks"). Else it is somebody else's:
+ *  "Evolution" is the title of many (review, 2026-12-25). */
+const canBeItsBook = (itsAuthor: string, title: string, author: string): boolean => {
+  const known = new Set([...wordsOf(`${author} ${title}`), 'audiobook', 'audiobooks']);
+  const names = wordsOf(itsAuthor); // none, or none long enough: nothing speaks against it
+  return !author.trim() || !names.length || names.some((w) => known.has(w));
+};
 
 /** Recover the RAW title from a document name when the `baseTitle` slot is blank: strip the
  *  `Author - ` prefix AND a trailing ` - Supplement`. Both must go, or the next run re-adds whichever
@@ -121,8 +134,13 @@ export interface SourceCreateEntry {
   categoryLabel: string;
   source: ReadwiseSource;
   eligible: ReadwiseHighlight[];
+  /** The ids of those that stand in another document, where the user has moved them: recorded in this one, not copied. */
+  unrecorded: string[];
   /** Highlights from matching `supplementals` sources — written under this doc's `Supplements` header. */
   supplements: ReadwiseHighlight[];
+  /** It had a document before, which the user has deleted, or renamed or moved away with its folder. The popup leaves the row unticked and
+   *  says why: what the user deletes doesn't come back by itself (review, 2026-12-25). */
+  hadDocument: boolean;
   /** True for a SUPPLEMENT DOCUMENT: a supplemental whose main source isn't in RemNote yet, so its
    *  highlights are held in their own `… - Supplement` doc until the main source appears and the sync
    *  stages a merge. Its highlights are plain bullets (the whole document is the supplement). */
@@ -146,8 +164,15 @@ export interface SourceUpdateEntry {
   changes: FieldChange[];
 }
 
+/** What a document lacks of its source's highlights. */
+export interface Missing {
+  highlights: ReadwiseHighlight[];
+  /** The ids of those that stand there and are only missing in its ledger: recorded along with the new ones. */
+  unrecorded: string[];
+}
+
 /** An existing source gaining new highlights (not yet in its ledger). */
-export interface SourceAddHighlights {
+export interface SourceAddHighlights extends Missing {
   id: string; // `ha:<remId>`
   sourceRemId: string;
   name: string;
@@ -162,7 +187,7 @@ export interface SourceAddHighlights {
 
 /** An EXISTING source doc gaining supplemental highlights (under its `Supplements` header). A new
  *  doc's supplements ride along in its `SourceCreateEntry` instead, so there's no cross-row ordering. */
-export interface SupplementAddEntry {
+export interface SupplementAddEntry extends Missing {
   id: string; // `hs:<remId>`
   name: string;
   rem: PluginRem;
@@ -288,6 +313,8 @@ export interface SyncPlan {
   excludedByCategory: number;
   /** Names of powerup-tagged docs with no readable Readwise id (see `SyncContext.orphanDocNames`). */
   orphanDocNames: string[];
+  /** Names of docs whose source has an older one too (see `SyncContext.doubledDocNames`). */
+  doubledDocNames: string[];
 }
 
 // ───────────────────────── Context ─────────────────────────
@@ -346,9 +373,19 @@ export interface SyncContext {
   /** Powerup-tagged docs under `Sources/` with no readable Readwise id — surfaced in the popup, because
    *  a sync on top of one silently imports its source a second time. */
   orphanDocNames: string[];
+  /** Docs whose source has another one: two devices that sync at the same moment can make it twice. Only the older is kept up to date, so the
+   *  popup says so. */
+  doubledDocNames: string[];
   existingSources: ExistingSource[];
+  /** The ids of every rem that carried the source powerup when the preview was made, wherever it is. One that has come since was made by
+   *  another window or device. */
+  knownDocs: Set<string>;
   /** user_book_id → the OLDEST source doc carrying that id. */
   sourceByBookId: Map<number, ExistingSource>;
+  /** The sources that have ever been copied here, each with the document it went to (`SOURCES_HERE_KEY`), and those that are here now: in a
+   *  document of their own, or as popular highlights in the book's. */
+  wereHere: Map<number, string>;
+  areHere: Map<number, string>;
   /** Decided once, when the context is built — the preview is the contract, so the apply never
    *  re-reads the settings (a toggle flipped between preview and apply must not change what it does). */
   incMode: IncrementalMode;
@@ -444,18 +481,32 @@ async function findSourcesParent(plugin: RNPlugin): Promise<PluginRem | undefine
   return (await plugin.rem.findByName([HIERARCHY.sources], root._id)) ?? undefined;
 }
 
+/** Give a new rem its place, before anything is written to it. It stands at the top level until then, where the plugin may not delete, so
+ *  what a failure or a closed tab leaves there stays. And RemNote moves a rem into one that is gone without a word, and moves nothing. */
+async function place(plugin: RNPlugin, rem: PluginRem, parent: PluginRem, position?: number): Promise<void> {
+  await rem.setParent(parent, position);
+  if (!(await plugin.rem.findOne(rem._id))?.parent) throw new Error('what it belongs to is gone by now — press Refresh');
+}
+
+/** Make a rem of this name under `parent`. */
+async function createNamed(plugin: RNPlugin, parent: PluginRem, name: string, position?: number, asDocument = false): Promise<PluginRem> {
+  const rem = await plugin.rem.createRem();
+  if (!rem) throw new Error(`createRem returned undefined for "${name}"`);
+  try {
+    await place(plugin, rem, parent, position);
+    await rem.setText([name]);
+    if (asDocument) await rem.setIsDocument(true);
+  } catch (err) {
+    await rem.remove().catch(() => undefined);
+    throw err;
+  }
+  return rem;
+}
+
 /** Find (or create) `Readwise / Sources` and return the `Sources` rem. */
 async function ensureSourcesParent(plugin: RNPlugin): Promise<PluginRem> {
   const root = await ensureRoot(plugin);
-  let sources = await plugin.rem.findByName([HIERARCHY.sources], root._id);
-  if (!sources) {
-    sources = await plugin.rem.createRem();
-    if (!sources) throw new Error('Failed to create the Sources document.');
-    await sources.setText([HIERARCHY.sources]);
-    await sources.setParent(root);
-    await sources.setIsDocument(true);
-  }
-  return sources;
+  return (await plugin.rem.findByName([HIERARCHY.sources], root._id)) ?? createNamed(plugin, root, HIERARCHY.sources, undefined, true);
 }
 
 /** Find the OLDEST non-structural child of `parent` named `name`. One scan per parent per run. */
@@ -492,11 +543,7 @@ async function ensureLookupDoc(plugin: RNPlugin, ctx: SyncContext, docName: stri
   const root = await ensureRoot(plugin);
   let doc = await oldestChildByName(plugin, ctx, root, docName);
   if (!doc) {
-    doc = await plugin.rem.createRem();
-    if (!doc) throw new Error(`Failed to create the "${docName}" document.`);
-    await doc.setText([docName]);
-    await doc.setParent(root);
-    await doc.setIsDocument(true);
+    doc = await createNamed(plugin, root, docName, undefined, true);
     registerChildName(ctx, root, docName, doc);
   }
   ctx.lookupCache.set(cacheKey, doc);
@@ -516,10 +563,7 @@ async function ensureRefRem(
   const doc = await ensureLookupDoc(plugin, ctx, docName);
   let rem = await oldestChildByName(plugin, ctx, doc, value);
   if (!rem) {
-    rem = await plugin.rem.createRem();
-    if (!rem) throw new Error(`Failed to create reference rem "${value}" under "${docName}".`);
-    await rem.setText([value]);
-    await rem.setParent(doc);
+    rem = await createNamed(plugin, doc, value);
     registerChildName(ctx, doc, value, rem);
   }
   ctx.lookupCache.set(cacheKey, rem);
@@ -553,11 +597,13 @@ export interface LookupDuplicate {
   referenceCount: number;
 }
 
-/** Whether a lookup rem has something that a fold can't move over, so that deleting it would lose it: the back of a
- *  card, a tag, another name (an alias), a source. The plugin makes them without any of these. */
+/** Whether a lookup rem has something that a fold can't move over, so that deleting it would lose it: more than plain text in its name (a
+ *  cloze, say), the back of a card, a tag, another name (an alias), a source, or rems that are tagged with it. The plugin makes them without
+ *  any of these. */
 async function hasItsOwn(rem: PluginRem): Promise<boolean> {
-  const lists = await Promise.all([rem.getTagRems(), rem.getAliases(), rem.getSources()]);
-  return !!rem.backText?.length || lists.some((list) => list.length > 0);
+  const lists = await Promise.all([rem.getTagRems(), rem.getAliases(), rem.getSources(), rem.taggedRem()]);
+  const inName = (rem.text ?? []).some((el) => typeof el !== 'string');
+  return inName || !!rem.backText?.length || lists.some((list) => list.length > 0);
 }
 
 /**
@@ -566,19 +612,21 @@ async function hasItsOwn(rem: PluginRem): Promise<boolean> {
  * its own; copies that have are never offered for deletion (review by Duet, finding S-2, 2026-12-25).
  * `rem.merge` is not used: it leaves references dangling. The Dates tree is searched level by level under
  * each KEPT copy (as Remzot folds its Dates); a fold that brings two same-named months together is found by
- * the next sync.
+ * the next sync. Only years, months and days: two notes of the user's with the same text under one of them were offered as well,
+ * until 2026-12-25.
  */
 async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Promise<LookupDuplicate[]> {
   const out: LookupDuplicate[] = [];
   const root = await plugin.rem.findByName([HIERARCHY.root], null);
   if (!root) return out;
 
-  const scan = async (parent: PluginRem, docName: string, path: string[], nested: boolean): Promise<void> => {
+  const scan = async (parent: PluginRem, docName: string, path: string[] = []): Promise<void> => {
+    const isDates = docName === HIERARCHY.dates;
     const groups = new Map<string, PluginRem[]>();
     for (const child of await parent.getChildrenRem()) {
       if (await isStructuralRem(child)) continue;
       const name = (await remName(plugin, child)).trim();
-      if (!name) continue;
+      if (!name || (isDates && !(path.length ? /^\d\d$/ : /^\d{4}$/).test(name))) continue;
       (groups.get(name) ?? groups.set(name, []).get(name)!).push(child);
     }
     for (const [name, rems] of groups) {
@@ -587,7 +635,7 @@ async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Promise<Lo
       if (rems.length > 1) for (const rem of rems) if (await hasItsOwn(rem)) withOwn.push(rem);
       const kept = withOwn[0] ?? rems[0];
       if (withOwn.length > 1)
-        log?.log('plan', `Not offered for folding: ${withOwn.length} copies of "${name}" under ${docName} each have a back side, a tag or an alias.`);
+        log?.log('plan', `Not offered for folding: ${withOwn.length} copies of "${name}" under ${docName} each have something of their own (a card, a tag, an alias), or are used as a tag.`);
       for (const duplicate of rems) {
         if (duplicate === kept || withOwn.includes(duplicate)) continue;
         out.push({
@@ -600,15 +648,45 @@ async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Promise<Lo
           referenceCount: (await duplicate.remsReferencingThis()).length,
         });
       }
-      if (nested) await scan(kept, docName, [...path, name], true);
+      if (isDates && path.length < 2) await scan(kept, docName, [...path, name]);
     }
   };
   for (const docName of [HIERARCHY.categories, HIERARCHY.authors, HIERARCHY.locations, HIERARCHY.dates]) {
     const doc = await plugin.rem.findByName([docName], root._id);
-    if (doc) await scan(doc, docName, [], docName === HIERARCHY.dates);
+    if (doc) await scan(doc, docName);
   }
   if (out.length) log?.log('plan', `Found ${out.length} duplicate lookup rem(s) that could be folded into another copy.`);
   return out;
+}
+
+/** Point every reference to `from` at `to`, since `from` is about to be deleted, and have the user's portals show `to` in its place. Throws if
+ *  anything points to it even then. */
+async function repointReferences(plugin: RNPlugin, from: PluginRem, to: PluginRem): Promise<void> {
+  const repoint = (rt: RichTextInterface): RichTextInterface =>
+    rt.map((el) => {
+      if (typeof el === 'string') return el;
+      // `_id`: the reference; `aliasId`: the name it is shown by, where RemNote's own menus write the rem itself; `qId`: a link with a text of
+      // its own. RemNote counts all three.
+      const led: Record<string, unknown> = { ...el };
+      for (const key of ['_id', 'aliasId', 'qId']) if (led[key] === from._id) led[key] = to._id;
+      return led;
+    }) as unknown as RichTextInterface;
+  /** What refers to `from`. RemNote's own hidden search portal on it does so too, but goes with it: pointed elsewhere, it would no longer be
+   *  known for RemNote's, and stand in the way of the delete as a bullet of the user's. */
+  const citing = async (): Promise<PluginRem[]> => (await from.remsReferencingThis()).filter((rem) => !isReferencesPortal(rem));
+  for (const { _id } of await citing()) {
+    const refRem = await plugin.rem.findOne(_id); // as it is NOW: its whole text is written back
+    // BOTH fields: a powerup property's VALUE lives in the property rem's backText, so rewriting only
+    // `text` would leave every source's Author/Category/Location reference pointing at the rem we are
+    // about to delete — turning a tidy-up into a library-wide dangling reference.
+    if (refRem?.text) await refRem.setText(repoint(refRem.text));
+    if (refRem?.backText) await refRem.setBackText(repoint(refRem.backText));
+  }
+  // (`getPortalType` answers nothing for a portal in which the user has put it; a search portal finds by itself what it shows.)
+  for (const portal of await from.portalsAndDocumentsIn())
+    if (portal.type === RemType.PORTAL && !(await portal.getPortalType())) await to.addToPortal(portal);
+  const pointing = (await citing()).length;
+  if (pointing) throw new Error(`${pointing} reference(s) still point to it, so it was not deleted`);
 }
 
 /** Fold ONE duplicate lookup rem into its canonical twin: move children, re-point every reference, then
@@ -627,7 +705,7 @@ async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate, log?:
   const duplicate = await asShown(dup.duplicate);
   const isBare = async (): Promise<void> => {
     if (await hasItsOwn(await asShown(duplicate)))
-      throw new Error('the copy to delete has a back side, a tag or an alias by now — press Refresh');
+      throw new Error('the copy to delete has something of its own by now (a card, a tag, an alias), or is used as a tag — press Refresh');
   };
   await isBare();
   /** Also the last look before the delete, so its bullets come last: a note may have been typed there meanwhile. */
@@ -642,23 +720,7 @@ async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate, log?:
     pos += 1;
   }
   await allMoved();
-  const repoint = (rt: RichTextInterface): RichTextInterface =>
-    rt.map((el) => {
-      if (typeof el === 'string') return el;
-      const obj = el as { i?: string; _id?: string };
-      if (obj.i === 'q' && obj._id === duplicate._id) return { ...(el as Record<string, unknown>), _id: canonical._id };
-      return el;
-    }) as RichTextInterface;
-  for (const { _id } of await duplicate.remsReferencingThis()) {
-    const refRem = await plugin.rem.findOne(_id); // as it is NOW: its whole text is written back
-    // BOTH fields: a powerup property's VALUE lives in the property rem's backText, so rewriting only
-    // `text` would leave every source's Author/Category/Location reference pointing at the rem we are
-    // about to delete — turning a tidy-up into a library-wide dangling reference.
-    if (refRem?.text) await refRem.setText(repoint(refRem.text));
-    if (refRem?.backText) await refRem.setBackText(repoint(refRem.backText));
-  }
-  const pointing = (await duplicate.remsReferencingThis()).length + (await duplicate.taggedRem()).length;
-  if (pointing) throw new Error(`${pointing} reference(s) or tag(s) still point to the duplicate, so it was not deleted`);
+  await repointReferences(plugin, duplicate, canonical);
   await allMoved();
   await duplicate.remove();
   log?.log('apply', `  folded duplicate "${dup.name}" under ${dup.docName} into the other copy.`);
@@ -751,6 +813,20 @@ function stopAfterFailedCheckpoint(
 const readSlotStrict = async (rem: PluginRem, slot: string): Promise<string> =>
   ((await rem.getPowerupProperty(SOURCE_POWERUP, slot)) ?? '').trim();
 
+/** The highlights that stand in a document, by their 📌. The ledger has them all, but for what a closed tab or another device kept from being
+ *  recorded, and that was copied a second time until 2026-12-25 (up to `LEDGER_CHECKPOINT`). Papers have looked for the 📌 from the start. */
+const standingIn = async (doc: PluginRem): Promise<Set<string>> => marksOn(await doc.getDescendants(), []);
+
+async function missingFrom(es: ExistingSource, highlights: ReadwiseHighlight[]): Promise<Missing> {
+  const missing = highlights.filter((h) => !es.ledger.has(String(h.id)));
+  return sortOut(missing, missing.length ? await standingIn(es.rem) : new Set());
+}
+/** Highlights that no ledger has, by whether they stand there. */
+function sortOut(highlights: ReadwiseHighlight[], standing: Set<string>): Missing {
+  const stands = (h: ReadwiseHighlight): boolean => standing.has(String(h.id));
+  return { highlights: highlights.filter((h) => !stands(h)), unrecorded: highlights.filter(stands).map((h) => String(h.id)) };
+}
+
 /** Read the ledger, retrying once. Unlike `getProp` this does NOT swallow a failure: a read that
  *  returns '' on error would be parsed as an EMPTY ledger, and writing that back would erase the
  *  document's whole dedup record and re-copy every highlight next run. Callers must let it throw so
@@ -766,8 +842,8 @@ async function readLedger(rem: PluginRem, log?: SyncLog): Promise<Set<string>> {
   }
 }
 
-/** Write the ledger, retrying once after a short pause — a lost ledger write is the single failure that
- *  can duplicate highlights on the next run, so it gets a second chance. */
+/** Write the ledger, retrying once after a short pause: a highlight that it lacks is known by its 📌 only for as long as the user keeps it,
+ *  and comes back once it is deleted. */
 async function writeLedger(rem: PluginRem, ids: Set<string>, log?: SyncLog): Promise<void> {
   try {
     await setProp(rem, SOURCE_SLOTS.syncedHighlightIds, serializeLedger(ids));
@@ -800,6 +876,32 @@ async function readIncrementalMode(
   return { wanted, mode: wanted };
 }
 
+const wereHereKey = (powerupRem: PluginRem): string => `${SOURCES_HERE_KEY}:${powerupRem._id}`;
+
+/** The sources that have ever been copied here (`SOURCES_HERE_KEY`). A failure stops nothing: one whose document was deleted counts as new. */
+async function readWereHere(plugin: RNPlugin, powerupRem: PluginRem, log?: SyncLog): Promise<Map<number, string>> {
+  try {
+    return new Map((await plugin.storage.getSynced<[number, string][]>(wereHereKey(powerupRem))) ?? []);
+  } catch (err) {
+    log?.log('plan', `Could not read which sources were copied before (${errMsg(err)}): one whose document you deleted is offered as new.`);
+    return new Map();
+  }
+}
+
+/** Remember which sources are here: at the start of an apply, in case the tab is closed in it, and at the end. After a failed read nothing is
+ *  written: that would forget all the others. */
+async function rememberSources(plugin: RNPlugin, powerupRem: PluginRem, ctx: SyncContext, log?: SyncLog): Promise<void> {
+  try {
+    const known = new Map((await plugin.storage.getSynced<[number, string][]>(wereHereKey(powerupRem))) ?? []);
+    const news = [...ctx.areHere].filter(([id, doc]) => known.get(id) !== doc);
+    news.push(...[...ctx.wereHere].filter(([id]) => !known.has(id) && !ctx.areHere.has(id))); // a document that stands outside `Sources`
+    for (const [id, doc] of news) known.set(id, doc);
+    if (news.length) await plugin.storage.setSynced(wereHereKey(powerupRem), [...known]);
+  } catch (err) {
+    log?.log('apply', `Could not remember which sources are copied (${errMsg(err)}).`);
+  }
+}
+
 /** Build a SyncContext from the popup's inputs (tag filter, included categories and the Reader map are
  *  all read/fetched by the popup and passed in), read the colour and Incremental Everything settings,
  *  and scan existing sources. `incMode` overrides the settings — for the test suite, which must not
@@ -821,10 +923,9 @@ export async function buildSyncContext(
   // (seen live 2026-11-24 after a plugin-host restart: "Cannot find powerup readwise-source") each
   // visible property reads as empty, so the preview staged a bogus "Will update source" row for EVERY
   // document. The apply already refuses in that state; the preview now refuses too.
-  if (!(await findPowerup(plugin, SOURCE_POWERUP))) {
-    const msg =
-      'Readwise Source powerup is not registered — reload the plugin (toggle it off/on in Settings → ' +
-      'Plugins → Build) and try again. Nothing was compared.';
+  const sourcePowerup = await findPowerup(plugin, SOURCE_POWERUP);
+  if (!sourcePowerup) {
+    const msg = `${notRegistered('Readwise Source')} Nothing was compared.`;
     opts.log?.log('plan', `ERROR (precondition): ${msg}`);
     throw new Error(msg);
   }
@@ -846,6 +947,7 @@ export async function buildSyncContext(
           : 'enrol each source once — at its first sync, or (a Reader source still being read) when it moves into the Archive'
     }.`
   );
+  const everyDoc = await sourcePowerup.taggedRem();
   const ctx: SyncContext = {
     tagList: opts.tagList,
     included: opts.included,
@@ -857,13 +959,31 @@ export async function buildSyncContext(
     childNameMaps: new Map(),
     refNameCache: new Map(),
     orphanDocNames: [],
+    doubledDocNames: [],
     existingSources: [],
+    knownDocs: new Set(everyDoc.map((doc) => doc._id)),
     sourceByBookId: new Map(),
+    wereHere: await readWereHere(plugin, sourcePowerup, opts.log),
+    areHere: new Map(),
     incMode,
     incWanted: modes.wanted,
     incSetup: undefined,
   };
   await scanExistingSources(plugin, ctx, opts.log);
+  // A renamed or moved folder isn't seen, and RemNote finds nothing by name in the first seconds after a page load: then EVERY source would be
+  // offered as new.
+  if (!ctx.existingSources.length && !ctx.orphanDocNames.length && ctx.knownDocs.size)
+    throw new Error(
+      `Remnote has ${ctx.knownDocs.size} source document(s), but none of them under Readwise/Sources, so their sources would be imported a second ` +
+        'time. Have you renamed or moved Readwise or Sources? Put it back: "Readwise" at the top level, with "Sources" in it. Have you moved the ' +
+        'documents? Move one back. Then press Refresh.'
+    );
+  // The user has moved the document of a source somewhere else: it isn't new either, whatever is remembered of it.
+  const inSources = new Set(ctx.existingSources.map((es) => es.rem._id));
+  for (const doc of everyDoc) {
+    const id = inSources.has(doc._id) ? 0 : Number(await readSlotStrict(doc, SOURCE_SLOTS.userBookId));
+    if (id && !ctx.wereHere.has(id)) ctx.wereHere.set(id, doc._id);
+  }
   return ctx;
 }
 
@@ -874,22 +994,23 @@ async function scanExistingSources(plugin: RNPlugin, ctx: SyncContext, log?: Syn
   if (!sourcesDoc) return;
   let n = 0;
   for (const child of await sourcesDoc.getChildrenRem()) {
-    if (await isStructuralRem(child)) continue;
     if (!(await child.hasPowerup(SOURCE_POWERUP))) continue; // a non-source doc the user added — leave it
     // STRICT read, with one retry: `getProp` would swallow a transient failure and return '', which is
     // indistinguishable from an unset slot — and a doc wrongly judged identity-less is re-created as a
     // SECOND full copy of the same source. Better to fail the preview loudly and be re-run.
-    let userBookIdStr: string;
-    let storedBase: string;
-    try {
-      userBookIdStr = await readSlotStrict(child, SOURCE_SLOTS.userBookId);
-      storedBase = await readSlotStrict(child, SOURCE_SLOTS.baseTitle);
-    } catch (err) {
+    // So with the title and the author, without which the preview offered to change the document's name, and the category, which tells a
+    // "… - Supplement" document.
+    const readIdentity = async () => ({
+      userBookIdStr: await readSlotStrict(child, SOURCE_SLOTS.userBookId),
+      storedBase: await readSlotStrict(child, SOURCE_SLOTS.baseTitle),
+      authorRt: await child.getPowerupPropertyAsRichText(SOURCE_POWERUP, SOURCE_SLOTS.author),
+      categoryRt: await child.getPowerupPropertyAsRichText(SOURCE_POWERUP, SOURCE_SLOTS.category),
+    });
+    const { userBookIdStr, storedBase, authorRt, categoryRt } = await readIdentity().catch(async (err) => {
       log?.log('plan', `Identity read failed for a source doc (${errMsg(err)}) — retrying once.`);
       await sleepMs(250);
-      userBookIdStr = await readSlotStrict(child, SOURCE_SLOTS.userBookId);
-      storedBase = await readSlotStrict(child, SOURCE_SLOTS.baseTitle);
-    }
+      return readIdentity();
+    });
     const userBookId = Number(userBookIdStr);
     if (!userBookIdStr || !Number.isFinite(userBookId)) {
       // Genuinely identity-less: a doc left by a create the browser killed between tagging and stamping
@@ -904,7 +1025,6 @@ async function scanExistingSources(plugin: RNPlugin, ctx: SyncContext, log?: Syn
     const name = await remName(plugin, child);
     // The Author property drives every display name now (`Author - Title`), so read it for EVERY doc
     // rather than lazily for colliding ones.
-    const authorRt = await getSlotRichText(child, SOURCE_SLOTS.author);
     const author = await slotToComparable(plugin, ctx.refNameCache, authorRt);
     // An Author reference whose target rem is gone resolves to '' — indistinguishable from "no author",
     // which would drop the author from the document's title for good. Flag it instead.
@@ -917,7 +1037,7 @@ async function scanExistingSources(plugin: RNPlugin, ctx: SyncContext, log?: Syn
         break;
       }
     }
-    const category = await slotToComparable(plugin, ctx.refNameCache, await getSlotRichText(child, SOURCE_SLOTS.category));
+    const category = await slotToComparable(plugin, ctx.refNameCache, categoryRt);
     // (baseTitle was read strictly above: a swallowed failure here would fall back to parsing the doc
     // name, which can permanently rewrite a title.)
     const baseTitle = storedBase || rawTitleFromName(name, author);
@@ -929,6 +1049,7 @@ async function scanExistingSources(plugin: RNPlugin, ctx: SyncContext, log?: Syn
     const prev = ctx.sourceByBookId.get(userBookId);
     if (prev)
       log?.log('plan', `WARNING: two source docs share Readwise book id ${userBookId} ("${prev.name}" / "${name}") — only the OLDEST is synced; merge or delete the other by hand.`);
+    if (prev) ctx.doubledDocNames.push(name);
     if (!prev || child.createdAt < prev.rem.createdAt) ctx.sourceByBookId.set(userBookId, es);
   }
   log?.log('plan', `Scanned ${n} existing source doc(s).`);
@@ -947,7 +1068,8 @@ const readerInfoOf = (source: ReadwiseSource, ctx: SyncContext): ReaderInfo | un
 
 /** Whether the user has finished a source, by its Reader doc id (see `DoneState`). Takes the id rather
  *  than the source so an existing doc can be judged by its stored `externalId` when Readwise did not
- *  return it. Same three-way logic as `desiredLocation`, so it always agrees with the Location property. */
+ *  return it. Same three-way logic as `desiredLocation`, so it agrees with the Location property (a place that Reader has added since is
+ *  unknown there, and `reading` here). */
 function doneStateOf(externalId: string | null | undefined, ctx: SyncContext): DoneState {
   const ext = (externalId ?? '').trim();
   if (!ext) return 'no-signal';
@@ -956,18 +1078,15 @@ function doneStateOf(externalId: string | null | undefined, ctx: SyncContext): D
   return ctx.readerComplete ? 'no-signal' : 'unknown';
 }
 
-/** Display label for a Reader `location` value; an unknown/empty value → "Not in Reader". */
-const locationLabelOf = (location: string | null | undefined): string =>
-  (location && LOCATION_LABEL[location]) || NOT_IN_READER;
-
 /** Desired Location label. `known:false` = a reader source missing from an INCOMPLETE Reader map (the
- *  sweep failed mid-way): leave an existing location alone / write none on create, rather than assert
- *  "Not in Reader". When the sweep completed, a reader source missing from the map really is gone from
+ *  sweep failed mid-way), or at a place that Reader has added since: leave an existing location alone / write none on create, rather
+ *  than assert "Not in Reader". When the sweep completed, a reader source missing from the map really is gone from
  *  Reader → "Not in Reader". Non-Reader sources (no external_id) are always "Not in Reader". */
 function desiredLocation(source: ReadwiseSource, ctx: SyncContext): { label: string; known: boolean } {
   if (!source.external_id) return { label: NOT_IN_READER, known: true };
   const info = ctx.readerByExternalId.get(source.external_id);
-  if (info) return { label: locationLabelOf(info.location), known: true };
+  const label = info && LOCATION_LABEL[info.location ?? ''];
+  if (info) return label ? { label, known: true } : { label: '', known: false };
   return ctx.readerComplete ? { label: NOT_IN_READER, known: true } : { label: '', known: false };
 }
 
@@ -983,7 +1102,7 @@ const readwiseUrlsOf = (source: ReadwiseSource, ctx: SyncContext): string[] =>
 interface NameEntry {
   base: string;
   userBookId: number;
-  category: () => Promise<string>;
+  category: string;
   assign: (name: string) => void;
 }
 
@@ -1005,8 +1124,7 @@ function nameAtDepth(base: string, category: string, userBookId: number, depth: 
  * can't be trusted this run.
  * Returns name maps keyed by existing rem id and by new userBookId.
  */
-async function computeDisplayNames(
-  plugin: RNPlugin,
+function computeDisplayNames(
   ctx: SyncContext,
   newSources: ReadwiseSource[],
   skipRemIds: Set<string>,
@@ -1020,7 +1138,7 @@ async function computeDisplayNames(
   /** Sources being created AS supplement documents this run — same suffix. */
   newSupplementBookIds: Set<number>,
   log?: SyncLog
-): Promise<{ existingName: Map<string, string>; newName: Map<number, string> }> {
+): { existingName: Map<string, string>; newName: Map<number, string> } {
   const existingName = new Map<string, string>();
   const newName = new Map<number, string>();
 
@@ -1038,9 +1156,7 @@ async function computeDisplayNames(
           ? displayBase(baseTitleOf(fetched), (fetched.author ?? '').trim())
           : displayBase(es.baseTitle, es.author)) + suffix,
       userBookId: es.userBookId,
-      category: fetched
-        ? async () => categoryLabelOf(fetched)
-        : async () => slotToComparable(plugin, ctx.refNameCache, await getSlotRichText(es.rem, SOURCE_SLOTS.category)),
+      category: fetched ? categoryLabelOf(fetched) : es.category,
       assign: (name) => existingName.set(es.rem._id, name),
     });
   }
@@ -1050,7 +1166,7 @@ async function computeDisplayNames(
         displayBase(baseTitleOf(s), (s.author ?? '').trim()) +
         (newSupplementBookIds.has(s.user_book_id) ? SUPPLEMENT_DOC_SUFFIX : ''),
       userBookId: s.user_book_id,
-      category: async () => categoryLabelOf(s),
+      category: categoryLabelOf(s),
       assign: (name) => newName.set(s.user_book_id, name),
     });
   }
@@ -1064,25 +1180,15 @@ async function computeDisplayNames(
       group[0].assign(group[0].base);
       continue;
     }
-    // Resolve the category only for the (rare) colliding groups, then escalate symmetrically.
-    const infos = await Promise.all(group.map(async (e) => ({ e, category: await e.category() })));
-    const depth = new Map<NameEntry, number>(infos.map((i) => [i.e, 1] as const));
+    // Escalate symmetrically.
+    const depth = new Map<NameEntry, number>(group.map((e) => [e, 1] as const));
+    const nameOf = (e: NameEntry): string => nameAtDepth(e.base, e.category, e.userBookId, depth.get(e)!);
     for (let pass = 0; pass < 2; pass++) {
-      const byName = new Map<string, typeof infos>();
-      for (const info of infos) {
-        const nm = nameKey(nameAtDepth(info.e.base, info.category, info.e.userBookId, depth.get(info.e)!));
-        (byName.get(nm) ?? byName.set(nm, []).get(nm)!).push(info);
-      }
-      for (const arr of byName.values()) {
-        if (arr.length > 1) for (const info of arr) {
-          const d = depth.get(info.e)!;
-          if (d < 2) depth.set(info.e, d + 1);
-        }
-      }
+      const byName = new Map<string, NameEntry[]>();
+      for (const e of group) (byName.get(nameKey(nameOf(e))) ?? byName.set(nameKey(nameOf(e)), []).get(nameKey(nameOf(e)))!).push(e);
+      for (const same of byName.values()) if (same.length > 1) for (const e of same) depth.set(e, Math.min(2, depth.get(e)! + 1));
     }
-    for (const info of infos) {
-      info.e.assign(nameAtDepth(info.e.base, info.category, info.e.userBookId, depth.get(info.e)!));
-    }
+    for (const e of group) e.assign(nameOf(e));
     log?.log('plan', `Disambiguated ${group.length} sources sharing "${group[0].base}".`);
   }
   return { existingName, newName };
@@ -1114,15 +1220,12 @@ async function ensureDateChild(plugin: RNPlugin, ctx: SyncContext, parent: Plugi
   let pos = kids.length;
   for (let i = 0; i < kids.length; i++) {
     const n = (await remName(plugin, kids[i])).trim();
-    if (n && n > name) {
+    if (/^\d+$/.test(n) && n > name) { // (not a note of the user's, or RemNote's hidden search portal)
       pos = i;
       break;
     }
   }
-  const rem = await plugin.rem.createRem();
-  if (!rem) throw new Error(`Failed to create the "${name}" date rem.`);
-  await rem.setText([name]);
-  await rem.setParent(parent, pos);
+  const rem = await createNamed(plugin, parent, name, pos);
   registerChildName(ctx, parent, name, rem);
   return rem;
 }
@@ -1157,12 +1260,11 @@ async function writeLocation(plugin: RNPlugin, ctx: SyncContext, rem: PluginRem,
 
 async function writeLink(plugin: RNPlugin, rem: PluginRem, url: string): Promise<void> {
   const u = url.trim();
-  // Always record the RAW url alongside the reference: the reference alone cannot be compared back to
-  // a url (see SOURCE_SLOTS.linkUrl), which used to stage the same "link" row on every single sync.
+  const lr = u ? await plugin.rem.createLinkRem(u, false) : undefined;
+  await setProp(rem, SOURCE_SLOTS.link, lr ? await refValue(plugin, lr) : u ? [u] : []);
+  // The RAW url goes beside the reference, which can't be compared back to a url (see SOURCE_SLOTS.linkUrl). LAST: it is all that
+  // the next sync compares, so written first it hid a link that was never changed (random weeks, 2026-12-25).
   await setProp(rem, SOURCE_SLOTS.linkUrl, u ? [u] : []);
-  if (!u) return void (await setProp(rem, SOURCE_SLOTS.link, []));
-  const lr = await plugin.rem.createLinkRem(u, false);
-  await setProp(rem, SOURCE_SLOTS.link, lr ? await refValue(plugin, lr) : [u]);
 }
 
 async function writeReadwiseUrls(plugin: RNPlugin, rem: PluginRem, urls: string[]): Promise<void> {
@@ -1185,15 +1287,14 @@ async function writeReadwiseUrls(plugin: RNPlugin, rem: PluginRem, urls: string[
 async function writeCover(plugin: RNPlugin, rem: PluginRem, url: string): Promise<void> {
   const u = url.trim();
   if (!u) return void (await setProp(rem, SOURCE_SLOTS.cover, []));
-  try {
-    await setProp(rem, SOURCE_SLOTS.cover, await plugin.richText.image(u).value());
-  } catch {
-    // A url RemNote's image element rejects must never fail the source write — but it must not leave
-    // the slot EMPTY either: the structural repair pass reads an empty slot as corrupt and would
-    // restage the identical row on every single sync. Storing the raw url as text keeps the state
-    // stable (and still tells the user what the cover was meant to be).
-    await setProp(rem, SOURCE_SLOTS.cover, [u]).catch(() => undefined);
-  }
+  const write = async (): Promise<void> => setProp(rem, SOURCE_SLOTS.cover, await plugin.richText.image(u).value());
+  // A url RemNote's image element rejects must never fail the source write — but it must not leave
+  // the slot EMPTY either: the structural repair pass reads an empty slot as corrupt and would
+  // restage the identical row on every single sync. Storing the raw url as text keeps the state
+  // stable (and still tells the user what the cover was meant to be). It stays for good, so a second try comes first.
+  await write()
+    .catch(write)
+    .catch(() => setProp(rem, SOURCE_SLOTS.cover, [u]).catch(() => undefined));
 }
 
 /** Append a plain body bullet (write-once summary / document_note) at `position`. No-op when empty. */
@@ -1201,25 +1302,29 @@ async function appendBodyBullet(plugin: RNPlugin, parent: PluginRem, text: strin
   const t = text.trim();
   if (!t) return;
   const b = await plugin.rem.createRem();
-  if (!b) return;
+  if (!b) throw new Error('createRem returned undefined for the summary or the note');
   await b.setParent(parent, position); // parent first: under the Readwise root it's removable on rollback
   await b.setText([t]);
 }
 
 /** Find (or create, as the LAST child) a source doc's `Supplements` header-1 rem. Idempotent. */
-async function ensureSupplementsRem(plugin: RNPlugin, doc: PluginRem, log?: SyncLog): Promise<PluginRem> {
+async function ensureSupplementsRem(plugin: RNPlugin, doc: PluginRem): Promise<PluginRem> {
   const children = await doc.getChildrenRem();
   const found = await findSupplementsRem(children);
   if (found) return found;
   const rem = await plugin.rem.createRem();
   if (!rem) throw new Error('createRem returned undefined for the Supplements header');
-  await rem.setParent(doc, children.length); // last child — supplements sit below the source's own highlights
-  await rem.setText([SUPPLEMENTS_HEADER]);
-  // Header 1 — and NOT merely cosmetic: it is how the section is recognised next run, so that a plain
-  // bullet reading "Supplements" can never be mistaken for it. Log if the host refuses.
-  await rem.setFontSize('H1').catch(() => {
-    log?.log('apply', '  WARNING: could not make the Supplements header an H1; the next sync may create a second one.');
-  });
+  try {
+    await place(plugin, rem, doc, children.length); // last child — supplements sit below the source's own highlights
+    // Header 1 — and NOT merely cosmetic: it is how the section is recognised next run, so that a plain
+    // bullet reading "Supplements" can never be mistaken for it. So it comes BEFORE the text, and must work: a
+    // plain "Supplements" that a closed tab left behind stayed, beside the second one that the next sync made.
+    await rem.setFontSize('H1');
+    await rem.setText([SUPPLEMENTS_HEADER]);
+  } catch (err) {
+    await rem.remove().catch(() => undefined);
+    throw err;
+  }
   return rem;
 }
 
@@ -1230,18 +1335,24 @@ async function ensureSupplementsRem(plugin: RNPlugin, doc: PluginRem, log?: Sync
 async function findSupplementsRem(children: PluginRem[]): Promise<PluginRem | undefined> {
   for (const c of [...children].reverse()) {
     if (!isSupplementsRem(c)) continue;
-    if ((await c.getFontSize().catch(() => undefined)) === 'H1') return c;
+    if ((await c.getFontSize()) === 'H1') return c; // a failure stops the row: taken for "no heading", it brought a second one
   }
   return undefined;
 }
 
-/** Where a source doc's OWN next highlight goes: at the end, but ABOVE the `Supplements` header so
- *  that section stays last. Also the child count, which callers use as the append position. */
+/** Where a highlight's 📌 leads; undefined for any other bullet. */
+const pinOf = (rem: PluginRem): string | undefined => {
+  for (const el of rem.text ?? []) if (typeof el !== 'string' && el.i === 'm' && el.text === '📌') return (el as { iUrl?: string }).iUrl ?? '';
+  return undefined;
+};
+
+/** Where a source doc's OWN next highlight goes: at the end, but ABOVE the `Supplements` header so that section stays last. Not above
+ *  it, though, when the user has moved it up, with highlights of the source's own below it: they would go to the top. */
 async function ownHighlightStart(doc: PluginRem): Promise<number> {
   const children = await doc.getChildrenRem();
   const header = await findSupplementsRem(children);
-  const i = header ? children.findIndex((c) => c._id === header._id) : -1;
-  return i >= 0 ? i : children.length;
+  const i = header ? children.findIndex((c) => c._id === header._id) : children.length;
+  return children.slice(i + 1).some((c) => pinOf(c) !== undefined) ? children.length : i;
 }
 
 const lookOf = (ctx: SyncContext): HighlightLook => ({ colors: ctx.applyColors, location: ctx.showLocation });
@@ -1556,7 +1667,7 @@ async function diffSource(
     changes.push({ field: 'author', fromDisplay: displayValue(curAuthor), toDisplay: displayValue(wantAuthor) });
 
   const catRt = await getSlotRichText(es.rem, SOURCE_SLOTS.category);
-  const curCat = await slotToComparable(plugin, ctx.refNameCache, catRt);
+  const curCat = es.category; // from the scan too, where a failed read isn't taken for an empty one
   const wantCat = categoryLabelOf(source);
   if (nameKey(curCat) !== nameKey(wantCat))
     changes.push({ field: 'category', fromDisplay: displayValue(curCat), toDisplay: displayValue(wantCat) });
@@ -1589,16 +1700,14 @@ async function diffSource(
             : { kind: 'unreadable' };
   }
 
-  // Link = the v2 source_url, else the Reader doc's source URL. When the source has no v2 URL and its
-  // Reader doc is unknown this run (incomplete sweep), the link is unknown too → skip the diff rather
-  // than stage "<url> → (empty)". Compare against the RAW url we stored when the link was written; the
+  // Link = the v2 source_url, else the Reader doc's source URL. When neither has one — the Reader doc is unknown this run (incomplete
+  // sweep), or was deleted there — the link that the document has stays: it still leads to the source. Compare against the RAW url we stored when the link was written; the
   // visible slot holds a reference whose name may be a page title, which can never equal the url.
   // Fall back to the resolved name only for documents written before that slot existed — one applied
   // row then populates it and the comparison is exact from then on.
-  const linkKnown = !!(source.source_url ?? '').trim() || loc.known;
-  const wantLink = linkKnown ? linkOf(source, ctx) : '';
+  const wantLink = linkOf(source, ctx);
   let linkRt: RichTextInterface | undefined;
-  if (linkKnown) {
+  if (wantLink) {
     const storedUrl = await getProp(es.rem, SOURCE_SLOTS.linkUrl);
     linkRt = await getSlotRichText(es.rem, SOURCE_SLOTS.link);
     const curLink = storedUrl || (await slotToComparable(plugin, ctx.refNameCache, linkRt));
@@ -1641,8 +1750,8 @@ async function diffSource(
       await slotHealth(plugin, cache, es.rem, SOURCE_SLOTS.date, { wantNonEmpty: true, wantCount: wantDate.length }),
       displayValue(wantDate.join('-'))
     );
-  if (linkKnown)
-    heal('link', await slotHealth(plugin, cache, es.rem, SOURCE_SLOTS.link, { wantNonEmpty: !!wantLink, els: linkRt }), displayValue(wantLink));
+  if (wantLink)
+    heal('link', await slotHealth(plugin, cache, es.rem, SOURCE_SLOTS.link, { wantNonEmpty: true, els: linkRt }), displayValue(wantLink));
 
   // `readwise` + `cover` are reachable ONLY through this repair pass — they are never value-diffed.
   // The readwise repair REPLACES the whole slot, so it may run only when this run actually knows the
@@ -1676,6 +1785,8 @@ export async function computeSyncPlan(
   log?: SyncLog
 ): Promise<SyncPlan> {
   log?.section('Compute sync plan (add-only)');
+  const inReader = sources.filter((s) => s.external_id);
+  log?.log('plan', `Reader has ${inReader.filter((s) => readerInfoOf(s, ctx)).length} of the ${inReader.length} source(s) that came from it.`);
   // Duplicate lookup rems are DETECTED here and folded only if the user ticks the row. Computing a plan
   // is a PREVIEW and must not write — and folding one moves children (possibly the user's own notes),
   // rewrites every rem in the KB that references it, and deletes it.
@@ -1685,35 +1796,40 @@ export async function computeSyncPlan(
   // RemNote when they were copied (and every doc an older version created for a supplemental — same
   // thing). They are excluded from the main-source candidates below, and once their main source exists
   // the sync stages a merge. See the two declarations below for how one is identified.
-  const supplementalBookIds = new Set(sources.filter(isSupplemental).map((s) => s.user_book_id));
-  /** EVERY supplement document, however identified — excluded from main-source candidates, suffixed,
-   *  and swept for merging. Detected by its stored Category as well as by the fetch, so a supplemental
-   *  deleted from Readwise can't turn its holding doc back into a main-source candidate (which would
-   *  collide with the real document and churn its name). */
-  const allSupplementDocs: ExistingSource[] = ctx.existingSources.filter(
-    (es) =>
-      supplementalBookIds.has(es.userBookId) ||
-      isSupplementDocCategory(es.category) ||
-      // Third signal, and the only one that cannot go blank: the name WE gave it. Needed when the
-      // supplemental has left the export AND the Category reference no longer resolves. It must match
-      // EXACTLY the name we would have generated — otherwise a real book actually titled
-      // "Dune - Supplement" is mistaken for a holding document, gets the suffix appended a second time,
-      // and is renamed on every single sync (verified 2026-09-05).
-      nameIsGeneratedSupplementName(es)
-  );
+  const returned = new Map(sources.map((s) => [s.user_book_id, s] as const));
+  /** EVERY supplement document — excluded from main-source candidates, suffixed, and swept for merging. What Readwise says of its source
+   *  decides; for one that it no longer returns, the stored Category (else the document of a supplemental that was deleted in Readwise
+   *  became a main-source candidate, collided with the real document and churned its name); and only when that is empty or refers to
+   *  nothing any more, the name: EXACTLY the one we would give it, for a book can be called "Dune - Supplement" itself. The OLDEST first: of two
+   *  for one supplemental that one is kept up to date, and merged; the other then has nothing new, and is left to the user. */
+  const allSupplementDocs: ExistingSource[] = ctx.existingSources
+    .filter((es) => {
+      const source = returned.get(es.userBookId);
+      if (source) return isSupplemental(source);
+      return es.category ? isSupplementDocCategory(es.category) : nameIsGeneratedSupplementName(es);
+    })
+    .sort((a, b) => a.rem.createdAt - b.rem.createdAt);
   const supplementDocRemIds = new Set(allSupplementDocs.map((es) => es.rem._id));
   /** book id → the OLDEST holding doc for it (oldest-wins, like `sourceByBookId`): with a cross-device
    *  duplicate, every copy is still excluded above, so one can never become the other's merge target. */
   const supplementDocs = new Map<number, ExistingSource>();
-  for (const es of allSupplementDocs) {
-    if (!supplementalBookIds.has(es.userBookId)) continue;
-    const prev = supplementDocs.get(es.userBookId);
-    if (!prev || es.rem.createdAt < prev.rem.createdAt) supplementDocs.set(es.userBookId, es);
-  }
+  for (const es of allSupplementDocs) if (returned.has(es.userBookId) && !supplementDocs.has(es.userBookId)) supplementDocs.set(es.userBookId, es);
+
+  /** Which highlights, of a source without a document or of popular ones that no ledger has, stand somewhere under `Sources`. The user may
+   *  have moved them there by hand, and deleted their document and its ledger with it. All 📌 are read once, and only if there are any such. */
+  let standing: Set<string> | undefined;
+  const notElsewhere = async (highlights: ReadwiseHighlight[]): Promise<Missing> => {
+    if (!standing && highlights.length) {
+      const sourcesDoc = await findSourcesParent(plugin);
+      standing = sourcesDoc ? await standingIn(sourcesDoc) : new Set();
+    }
+    return sortOut(highlights, standing ?? new Set());
+  };
 
   const pendingNew: {
     source: ReadwiseSource;
     eligible: ReadwiseHighlight[];
+    unrecorded: string[];
     supplements: ReadwiseHighlight[];
     /** A supplement document is waiting for this source to exist so it can be folded into it — so the
      *  document must be created even with nothing of its own to put in it, or neither ever converges. */
@@ -1770,15 +1886,19 @@ export async function computeSyncPlan(
     }
     // A supplemental is routed to its main source below — or, failing that, to a document of its own.
     if (isSupplemental(s)) {
-      if (eligible.length) supplementals.push({ source: s, eligible });
+      supplementals.push({ source: s, eligible });
       continue;
     }
     const es = ctx.sourceByBookId.get(s.user_book_id);
     // Note: a source with no eligible highlights is still a candidate — it may earn a document from
     // its supplements alone. Only entries with content are emitted as creates below.
-    if (!es) pendingNew.push({ source: s, eligible, supplements: [] });
-    else existingTouched.push({ es, source: s, eligible });
+    if (!es) {
+      const { highlights, unrecorded } = await notElsewhere(eligible);
+      pendingNew.push({ source: s, eligible: highlights, unrecorded, supplements: [] });
+    } else existingTouched.push({ es, source: s, eligible });
   }
+
+  log?.log('plan', `${matchingHighlights} highlight(s) match the tag filter; ${excludedByCategory} source(s) left out by the category settings.`);
 
   // What Readwise says about each existing doc THIS run — fresher than its stored slots, and what the
   // naming + the supplement join must both use, or a renamed source stops matching.
@@ -1788,27 +1908,34 @@ export async function computeSyncPlan(
     return f ? [baseTitleOf(f), (f.author ?? '').trim()] : [es.baseTitle, es.author];
   };
 
-  // ── Join each supplemental to its MAIN source: exact title+author, else a UNIQUE title-only match.
+  // ── Join each supplemental to its MAIN source (`homeOf`, `booksFor`).
   // Candidates are existing docs (excluding supplement docs) plus the sources being created this run.
-  type MainTarget = { es: ExistingSource } | { pending: (typeof pendingNew)[number] };
-  const byTitleAuthor = new Map<string, MainTarget[]>();
+  type MainTarget = { es?: ExistingSource; pending?: (typeof pendingNew)[number]; author: string; isBook: boolean };
+  /** The sources by title, books and others. */
   const byTitle = new Map<string, MainTarget[]>();
-  const indexMain = (title: string, author: string, target: MainTarget): void => {
-    for (const [m, k] of [
-      [byTitleAuthor, titleAuthorKey(title, author)],
-      [byTitle, titleOnlyKey(title)],
-    ] as [Map<string, MainTarget[]>, string][]) {
-      const arr = m.get(k);
-      if (arr) arr.push(target);
-      else m.set(k, [target]);
-    }
+  const indexMain = (title: string, target: MainTarget): void => {
+    const key = titleOnlyKey(title);
+    byTitle.set(key, [...(byTitle.get(key) ?? []), target]);
   };
-  for (const es of ctx.existingSources)
-    if (!supplementDocRemIds.has(es.rem._id)) indexMain(...mainTitleAuthorOf(es), { es });
-  for (const p of pendingNew) indexMain(baseTitleOf(p.source), (p.source.author ?? '').trim(), { pending: p });
+  for (const es of ctx.existingSources) {
+    if (supplementDocRemIds.has(es.rem._id)) continue;
+    const [title, author] = mainTitleAuthorOf(es);
+    indexMain(title, { es, author, isBook: isBookCategory(returned.get(es.userBookId)?.category ?? es.category) });
+  }
+  for (const p of pendingNew) indexMain(baseTitleOf(p.source), { pending: p, author: p.source.author ?? '', isBook: isBookCategory(p.source.category) });
+  /** The sources that a supplemental can belong to: those with its title and its author, else the only one with its title that can be its
+   *  book. A book goes before an article or a podcast of the same name. */
+  const booksFor = (title: string, author: string): MainTarget[] => {
+    const named = byTitle.get(titleOnlyKey(title)) ?? [];
+    const booksFirst = (list: MainTarget[]): MainTarget[] => (list.some((c) => c.isBook) ? list.filter((c) => c.isBook) : list);
+    const same = booksFirst(named.filter((c) => nameKey(c.author).toLowerCase() === nameKey(author).toLowerCase()));
+    if (same.length) return same;
+    const close = booksFirst(named.filter((c) => canBeItsBook(c.author, title, author)));
+    return close.length === 1 ? close : [];
+  };
 
-  /** Every highlight id recorded by ANY document, built once on first use. Used only as the safety net
-   *  above — never for ordinary dedup, which stays per-document by design. */
+  /** Every highlight id recorded by ANY document, built once on first use. For popular highlights only, which can come to be in another
+   *  document than the one they are matched with now: a source's own are looked for in its own document. */
   let allLedgerIds: Set<string> | undefined;
   const anyLedgerHas = (id: string): boolean => {
     if (!allLedgerIds) {
@@ -1819,160 +1946,87 @@ export async function computeSyncPlan(
   };
 
   /** Supplement highlights to append under an EXISTING main doc's `Supplements` header. */
-  const supplementsByRemId = new Map<string, { es: ExistingSource; highlights: ReadwiseHighlight[] }>();
+  const supplementsByRemId = new Map<string, { es: ExistingSource } & Missing>();
   /** New highlights for a supplement DOCUMENT — one still waiting for its main source, or one whose fold
-   *  into it is staged this same run (see branch 1 below). */
-  const supplementDocAdds = new Map<string, { es: ExistingSource; highlights: ReadwiseHighlight[] }>();
+   *  into it is staged this same run. */
+  const supplementDocAdds = new Map<string, { es: ExistingSource } & Missing>();
   /** Supplement documents whose main source now EXISTS — fold them in. */
   const toMergeSupplementDocs: SupplementMerge[] = [];
   /** Supplementals with no main source and no document yet — give them one to hold the highlights. */
-  const newSupplementDocs: { source: ReadwiseSource; eligible: ReadwiseHighlight[] }[] = [];
+  const newSupplementDocs: { source: ReadwiseSource; eligible: ReadwiseHighlight[]; unrecorded: string[] }[] = [];
 
+  const mains = ctx.existingSources
+    .filter((es) => !supplementDocRemIds.has(es.rem._id))
+    .sort((a, b) => a.rem.createdAt - b.rem.createdAt);
+  /** Where a supplemental's highlights belong: in the document that has some of them already, else in the one of this name; of several the
+   *  OLDEST (their order in `Sources/` shifts). Or in a book that is being CREATED this run. By name alone they moved on to another book, and
+   *  were copied there a second time, when a title was edited in Readwise or a second book of that name came along (random weeks, 2026-12-25). */
+  const homeOf = (id: number, title: string, author: string, highlightIds: string[]) => {
+    const named = booksFor(title, author);
+    const coming = named.flatMap((c) => c.pending ?? []);
+    // Remembered too, for when no ledger tells: Readwise has replaced them all by others, say.
+    const known = mains.find((es) => highlightIds.some((h) => es.ledger.has(h))) ?? mains.find((es) => es.rem._id === ctx.wereHere.get(id));
+    return {
+      known,
+      existing: known ?? mains.find((es) => named.some((c) => c.es === es)),
+      pending: coming.find((p) => !ctx.wereHere.has(p.source.user_book_id)) ?? coming[0], // rather one that will be made than one that is unticked
+    };
+  };
+  const titleAndAuthor = (s: ReadwiseSource): [string, string] => [baseTitleOf(s), (s.author ?? '').trim()];
+
+  for (const es of ctx.existingSources) ctx.areHere.set(es.userBookId, es.rem._id);
   for (const { source, eligible } of supplementals) {
-    const title = baseTitleOf(source);
-    const author = (source.author ?? '').trim();
-    const exact = byTitleAuthor.get(titleAuthorKey(title, author)) ?? [];
-    const loose = byTitle.get(titleOnlyKey(title)) ?? [];
-    const candidates = exact.length ? exact : loose.length === 1 ? loose : [];
-    // Deterministic pick: an existing doc that ALREADY holds some of these supplement ids wins (so a
-    // second doc for the same book can never get a duplicate copy), else the OLDEST existing doc — the
-    // same oldest-wins rule `sourceByBookId` uses. `Sources/` child order is newest-first and shifts
-    // whenever a doc is created, so it must never decide this.
-    const existingCands = candidates
-      .filter((c): c is { es: ExistingSource } => 'es' in c)
-      .sort((a, b) => a.es.rem.createdAt - b.es.rem.createdAt);
-    // Stepwise rather than a `??` chain: `existingCands[0]` is typed as always-defined (index access
-    // isn't checked), which would collapse the union and make the pending branch look unreachable.
-    let target: MainTarget | undefined = existingCands.find((c) =>
-      eligible.some((h) => c.es.ledger.has(String(h.id)))
-    );
-    if (!target && existingCands.length) target = existingCands[0];
-    if (!target && candidates.length) target = candidates[0];
-
-    // This supplemental's own document, if one was created on an earlier run (or by an older version).
-    const suppDoc = supplementDocs.get(source.user_book_id);
-
-    if (target && 'es' in target) {
-      // The main document exists. Fold in any holding document, and append whatever is still missing.
-      if (suppDoc) {
-        toMergeSupplementDocs.push({
-          id: `mg:${suppDoc.rem._id}`,
-          supplementName: suppDoc.name,
-          supplementRem: suppDoc.rem,
-          supplementBookId: suppDoc.userBookId,
-          targetName: target.es.name,
-          targetRem: target.es.rem,
-          ledgerCount: suppDoc.ledger.size,
-        });
-      }
-      // While a holding doc is being folded in THIS run, append nothing to the MAIN doc: let the fold
-      // move the real bullets. Two reasons — and one non-reason, stated plainly:
-      //   • ordering: the fold appends below whatever `applyAddSupplements` already wrote, so appending
-      //     first would put the newest highlights ABOVE the folded ones.
-      //   • one writer per `Supplements` rem per apply, which is far easier to reason about.
-      //   • NOT a duplication fix. A bullet the holding doc holds but never recorded is invisible to
-      //     both designs: appending now duplicates it now, deferring duplicates it next run. What
-      //     actually keeps that set empty is the strict `readLedger` and the small LEDGER_CHECKPOINT.
-      // The new highlights go to the HOLDING doc instead, as an ordinary add row: adds run before
-      // merges, so the fold carries them over below the older ones, and the fold re-reads both
-      // ledgers when it runs. They used to be deferred to the next run — staged NOWHERE, and never
-      // shown, for as long as the merge stayed unticked or kept failing (review finding, 2026-11-24).
-      if (suppDoc) {
-        const mainLedger = target.es.ledger;
-        const fresh = eligible.filter(
-          (h) => !suppDoc.ledger.has(String(h.id)) && !mainLedger.has(String(h.id))
-        );
-        if (fresh.length) supplementDocAdds.set(suppDoc.rem._id, { es: suppDoc, highlights: fresh });
-        continue;
-      }
-      // Hoisted: `target` is a `let`, so TS drops its narrowing inside a closure.
-      const mainDoc = target.es;
-      const fresh = eligible.filter((h) => !mainDoc.ledger.has(String(h.id)));
-      if (!fresh.length) continue;
-      const cur = supplementsByRemId.get(mainDoc.rem._id);
-      if (cur) cur.highlights.push(...fresh);
-      else supplementsByRemId.set(mainDoc.rem._id, { es: mainDoc, highlights: fresh });
-      continue;
-    }
-
-    if (target) {
-      // The main source is being CREATED this run: attach what the holding doc doesn't already have.
-      // No merge is staged — its target rem doesn't exist yet — so the NEXT sync folds the holding
-      // document in, once the main document is real. Converges in two runs, with nothing duplicated.
-      if (suppDoc) target.pending.needed = true;
-      const fresh = suppDoc ? eligible.filter((h) => !suppDoc.ledger.has(String(h.id))) : eligible;
-      if (fresh.length) target.pending.supplements.push(...fresh);
-      continue;
-    }
-
-    // No main source anywhere: hold the highlights in a supplement document of their own.
-    if (suppDoc) {
-      const fresh = eligible.filter((h) => !suppDoc.ledger.has(String(h.id)));
-      if (fresh.length) supplementDocAdds.set(suppDoc.rem._id, { es: suppDoc, highlights: fresh });
+    const { known, existing, pending } = homeOf(source.user_book_id, ...titleAndAuthor(source), (source.highlights ?? []).map((h) => String(h.id)));
+    if (known && !ctx.areHere.has(source.user_book_id)) ctx.areHere.set(source.user_book_id, known.rem._id);
+    /** They were here, in a document of their own or in the book's, and the user has deleted it: they don't come back with another one, but are
+     *  offered like any source whose document was deleted. */
+    const deleted = ctx.wereHere.has(source.user_book_id) && !ctx.areHere.has(source.user_book_id);
+    // Its own document, if one was created on an earlier run (or by an older version), gets the new ones, also when it is merged this same run:
+    // the merge comes after the adds and carries them over, below the older ones. (Until 2026-11-24 they waited for the next run, unseen for
+    // as long as the merge stayed unticked or kept failing.)
+    const to = supplementDocs.get(source.user_book_id) ?? (deleted ? undefined : existing);
+    // Copied once, whichever document has recorded it or has it: also one that lost its book since, or was only partly ticked.
+    const { highlights, unrecorded } = await notElsewhere(eligible.filter((h) => !anyLedgerHas(String(h.id))));
+    if (!highlights.length) continue;
+    if (to) {
+      const adds = to === existing ? supplementsByRemId : supplementDocAdds;
+      const cur = adds.get(to.rem._id);
+      adds.set(to.rem._id, {
+        es: to,
+        highlights: [...(cur?.highlights ?? []), ...highlights],
+        unrecorded: [...(cur?.unrecorded ?? []), ...unrecorded],
+      });
+    } else if (pending && (!deleted || ctx.wereHere.has(pending.source.user_book_id))) {
+      pending.supplements.push(...highlights);
+      pending.unrecorded.push(...unrecorded);
     } else {
-      // Narrow exception to per-source dedup (see the design note: highlights are otherwise deduped per
-      // document ON PURPOSE). A supplemental's join is title+author, so a title edit in Readwise breaks
-      // it — and an already-folded supplemental would then be copied wholesale into a NEW holding doc,
-      // duplicating highlights that are sitting in the main document already. Only start holding a
-      // highlight that no document anywhere has recorded.
-      const unseen = eligible.filter((h) => !anyLedgerHas(String(h.id)));
-      if (!unseen.length) {
-        log?.log(
-          'plan',
-          `  supplement "${title}": no main source matched (its title may have changed in Readwise), but every highlight is already recorded elsewhere — nothing to do.`
-        );
-        continue;
-      }
-      newSupplementDocs.push({ source, eligible: unseen });
+      // No book anywhere: they are held in a document of their own.
+      newSupplementDocs.push({ source, eligible: highlights, unrecorded });
       log?.log(
         'plan',
-        `  supplement "${title}": no main source yet — will be held in its own "${SUPPLEMENT_DOC_SUFFIX.trim()}" document and merged when the source appears.`
+        `  supplement "${baseTitleOf(source)}": ${deleted ? 'you deleted it with its document' : 'no main source yet'} — offered with its own "${SUPPLEMENT_DOC_SUFFIX.trim()}" document, which is merged once the source has one.`
       );
     }
   }
 
-  // A supplement document whose supplemental contributed nothing THIS run — every one of its highlights
-  // filtered out by the tag filter, say — still deserves folding in once its main source exists, or it
-  // would linger forever. Match it on its OWN stored title + author and stage those merges too.
-  const alreadyMerging = new Set(toMergeSupplementDocs.map((m) => m.supplementRem._id));
-  // Also by BOOK ID: a cross-device race can leave two holding docs for one supplemental, holding the
-  // same bullets. Folding both into the same main doc would move that content in twice, so only the
-  // one already staged (the oldest) is folded; the other is left for the user, who is warned by the
-  // "two source docs share Readwise book id" line the scan emits.
-  const mergingBookIds = new Set(toMergeSupplementDocs.map((m) => m.supplementBookId));
+  // Every supplement document whose book is there is merged into it, also one that has nothing new this run (every one of its highlights filtered
+  // out by the tag filter, say, or no longer returned).
   for (const es of allSupplementDocs) {
-    if (alreadyMerging.has(es.rem._id)) continue;
-    if (mergingBookIds.has(es.userBookId)) {
-      log?.log(
-        'plan',
-        `  a second holding document for Readwise book id ${es.userBookId} ("${es.name}") is NOT being folded in — it would move the same bullets twice; delete it by hand once the first has merged.`
-      );
-      continue;
-    }
-    const exact = byTitleAuthor.get(titleAuthorKey(es.baseTitle, es.author)) ?? [];
-    const loose = byTitle.get(titleOnlyKey(es.baseTitle)) ?? [];
-    const cands = exact.length ? exact : loose.length === 1 ? loose : [];
-    const main = cands
-      .filter((c): c is { es: ExistingSource } => 'es' in c)
-      .sort((a, b) => a.es.rem.createdAt - b.es.rem.createdAt)[0];
-    if (!main) {
-      // No existing main — but if exactly one is being CREATED this run, mark it needed so it gets a
-      // document even with nothing of its own. Otherwise it is never created, so the sweep never finds
-      // it, and this holding document is stranded for good.
-      const pendings = cands.filter((c): c is { pending: (typeof pendingNew)[number] } => !('es' in c));
-      if (pendings.length === 1) pendings[0].pending.needed = true;
-      continue;
-    }
-    toMergeSupplementDocs.push({
-      id: `mg:${es.rem._id}`,
-      supplementName: es.name,
-      supplementRem: es.rem,
-      supplementBookId: es.userBookId,
-      targetName: main.es.name,
-      targetRem: main.es.rem,
-      ledgerCount: es.ledger.size,
-    });
-    mergingBookIds.add(es.userBookId);
+    const source = returned.get(es.userBookId);
+    const { existing, pending } = homeOf(es.userBookId, ...(source ? titleAndAuthor(source) : ([es.baseTitle, es.author] as const)), [...es.ledger]);
+    if (existing)
+      toMergeSupplementDocs.push({
+        id: `mg:${es.rem._id}`,
+        userBookId: es.userBookId,
+        supplementName: es.name,
+        supplementRem: es.rem,
+        targetName: existing.name,
+        targetRem: existing.rem,
+        ledgerCount: es.ledger.size,
+      });
+    // The book is only being created this run, so the next one merges it. It gets its document even with nothing of its own: else it is never
+    // created, and this one is stranded for good.
+    else if (pending) pending.needed = true;
   }
 
   // Only sources with content (own highlights or supplements) become documents.
@@ -1980,6 +2034,14 @@ export async function computeSyncPlan(
   // Docs about to be folded in are excluded from naming: they are deleted by the merge, so renaming
   // them first would be pure churn (and they share their main doc's title+author).
   const mergingRemIds = new Set(toMergeSupplementDocs.map((m) => m.supplementRem._id));
+  // One that stays is compared with Readwise like every other document (its highlights are planned above): until 2026-12-25 its name and
+  // properties were never repaired, nor finished when a closed tab had cut its creation short.
+  for (const { source } of supplementals) {
+    const es = supplementDocs.get(source.user_book_id);
+    if (!es || mergingRemIds.has(es.rem._id)) continue;
+    existingTouched.push({ es, source, eligible: [] });
+    fetchedByRem.set(es.rem._id, source);
+  }
   // A doc whose Author reference dangles and which Readwise did NOT return this run has no trustworthy
   // author, so its desired name can't be computed — leave its name alone rather than strip the author.
   const namingSkipRemIds = new Set(mergingRemIds);
@@ -1989,19 +2051,15 @@ export async function computeSyncPlan(
       log?.log('plan', `Leaving "${es.name}" un-renamed: its Author reference no longer resolves (restore or re-sync that source to fix the title).`);
     }
   const newSupplementBookIds = new Set(newSupplementDocs.map((n) => n.source.user_book_id));
-  const { existingName, newName } = await computeDisplayNames(
-    plugin,
-    ctx,
-    [...creating.map((p) => p.source), ...newSupplementDocs.map((n) => n.source)],
-    namingSkipRemIds,
-    fetchedByRem,
-    supplementDocRemIds,
-    newSupplementBookIds,
-    log
-  );
+  const newSources = [...creating, ...newSupplementDocs].map((n) => n.source);
+  const names = (news: ReadwiseSource[]) =>
+    computeDisplayNames(ctx, news, namingSkipRemIds, fetchedByRem, supplementDocRemIds, newSupplementBookIds, log);
+  // One whose document was deleted has no part in the names of the others: it is hardly made again, and they would be told apart from nothing.
+  const { existingName, newName } = names(newSources.filter((s) => !ctx.wereHere.has(s.user_book_id)));
+  const nameIfMadeAgain = newSources.some((s) => ctx.wereHere.has(s.user_book_id)) ? names(newSources).newName : newName;
 
   const nameForNew = (source: ReadwiseSource, isSupplementDoc: boolean): string =>
-    newName.get(source.user_book_id) ??
+    (ctx.wereHere.has(source.user_book_id) ? nameIfMadeAgain : newName).get(source.user_book_id) ??
     displayBase(baseTitleOf(source), (source.author ?? '').trim()) + (isSupplementDoc ? SUPPLEMENT_DOC_SUFFIX : '');
   // ── Incremental Everything: who is enrolled, decided HERE so the preview shows it ──────────────────
   // `readerWhenArchived` (the default) enrols each doc ONCE, on an event: at its first sync when it is
@@ -2015,10 +2073,10 @@ export async function computeSyncPlan(
   const incRule: IncrementalMode = ctx.incMode !== 'off' ? ctx.incMode : ctx.incWanted;
   const ieMissing = ctx.incMode === 'off' && ctx.incWanted !== 'off';
   const missed = new Set<string>();
-  /** Stage an enrolment decision — or, while IE is not running, only count it (once per doc). */
-  const stage = (wanted: boolean, key: string): boolean => {
+  /** Stage an enrolment decision — or, while IE is not running, only count it (once per doc; not one that the popup leaves unticked). */
+  const stage = (wanted: boolean, key: string, ticked = true): boolean => {
     if (wanted && ieMissing) {
-      missed.add(key);
+      if (ticked) missed.add(key);
       return false;
     }
     return wanted;
@@ -2046,27 +2104,31 @@ export async function computeSyncPlan(
   };
 
   const toCreateSources: SourceCreateEntry[] = [
-    ...creating.map(({ source, eligible, supplements }) => ({
+    ...creating.map(({ source, eligible, unrecorded, supplements }) => ({
       id: `sc:${source.user_book_id}`,
       userBookId: source.user_book_id,
       name: nameForNew(source, false),
       categoryLabel: categoryLabelOf(source),
       source,
       eligible,
+      unrecorded,
       supplements,
+      hadDocument: ctx.wereHere.has(source.user_book_id),
       isSupplementDoc: false,
-      makeIncremental: stage(enrolOnCreate(source), `sc:${source.user_book_id}`),
+      makeIncremental: stage(enrolOnCreate(source), `sc:${source.user_book_id}`, !ctx.wereHere.has(source.user_book_id)),
     })),
     // Supplement documents: the supplemental's highlights are the document's OWN bullets (the whole
     // document is the supplement), so a later merge can move them straight into the main doc.
-    ...newSupplementDocs.map(({ source, eligible }) => ({
+    ...newSupplementDocs.map(({ source, eligible, unrecorded }) => ({
       id: `sc:${source.user_book_id}`,
       userBookId: source.user_book_id,
       name: nameForNew(source, true),
       categoryLabel: categoryLabelOf(source),
       source,
       eligible,
+      unrecorded,
       supplements: [] as ReadwiseHighlight[],
+      hadDocument: ctx.wereHere.has(source.user_book_id),
       isSupplementDoc: true,
       // Never enrolled, in either mode: the merge into the main document deletes this doc, and IE's
       // history for it with it (review finding 9, 2026-11-24). The main document's own rule decides.
@@ -2083,7 +2145,7 @@ export async function computeSyncPlan(
   for (const { es, source, eligible } of existingTouched) {
     touchedRemIds.add(es.rem._id);
     const { changes: diffed, storedLocation } = await diffSource(plugin, ctx, es, source, existingName.get(es.rem._id));
-    const newHls = eligible.filter((h) => !es.ledger.has(String(h.id)));
+    const { highlights: newHls, unrecorded } = await missingFrom(es, eligible);
     if (newHls.length)
       toAddHighlights.push({
         id: `ha:${es.rem._id}`,
@@ -2091,6 +2153,7 @@ export async function computeSyncPlan(
         name: es.name,
         rem: es.rem,
         highlights: newHls,
+        unrecorded,
         makeIncremental: stage(await enrolOnNewContent(es.rem), es.rem._id),
       });
     // Done = archived in Reader, and enrolment is an EVENT (the user's rule, 2026-11-25): the move into
@@ -2106,7 +2169,7 @@ export async function computeSyncPlan(
     // the untouched pass below — so its move is used up too).
     let enrol = false;
     let undecided = false;
-    const reason = enrolEvent(doneStateOf(source.external_id, ctx), storedLocation);
+    const reason = supplementDocRemIds.has(es.rem._id) ? undefined : enrolEvent(doneStateOf(source.external_id, ctx), storedLocation);
     if (reason) {
       const blocker = await incrementalBlocker(es.rem);
       if (blocker === 'unreadable') {
@@ -2121,31 +2184,31 @@ export async function computeSyncPlan(
     }
     const changes = undecided ? diffed.filter((c) => c.field !== 'location') : diffed;
     if (changes.length) toUpdateSources.push({ id: `su:${es.rem._id}`, name: es.name, rem: es.rem, source, changes });
-    if (!changes.length && !newHls.length && !supplementsByRemId.has(es.rem._id) && !enrol)
+    if (!changes.length && !newHls.length && !supplementsByRemId.has(es.rem._id) && !supplementDocAdds.has(es.rem._id) && !enrol)
       alreadyInSync.push({ id: `k:${es.rem._id}`, name: es.name });
     await yieldToHost(); // the repair pass added slot reads per source; keep the iframe breathing
   }
 
   // A supplement document gains its new highlights as ordinary bullets — one still waiting for its main
-  // source, or one whose fold is staged this run (it is never in `existingTouched`, so these ids can't
-  // clash). Never enrolled: the fold deletes it sooner or later (review finding 9, 2026-11-24).
-  for (const { es, highlights } of supplementDocAdds.values())
+  // source, or one whose fold is staged this run (one that stays is in `existingTouched` without highlights, so these
+  // ids can't clash). Never enrolled: the fold deletes it sooner or later (review finding 9, 2026-11-24).
+  for (const { es, ...missing } of supplementDocAdds.values())
     toAddHighlights.push({
       id: `ha:${es.rem._id}`,
       sourceRemId: es.rem._id,
       name: es.name,
       rem: es.rem,
-      highlights,
+      ...missing,
       makeIncremental: false,
     });
 
   const toAddSupplements: SupplementAddEntry[] = [];
-  for (const { es, highlights } of supplementsByRemId.values()) {
+  for (const { es, ...missing } of supplementsByRemId.values()) {
     toAddSupplements.push({
       id: `hs:${es.rem._id}`,
       name: es.name,
       rem: es.rem,
-      highlights,
+      ...missing,
       makeIncremental: stage(await enrolOnNewContent(es.rem), es.rem._id),
     });
   }
@@ -2161,9 +2224,8 @@ export async function computeSyncPlan(
     const desiredName = existingName.get(es.rem._id);
     if (desiredName && nameKey(es.name) !== nameKey(desiredName))
       changes.push({ field: 'name', fromDisplay: es.name || UNTITLED, toDisplay: desiredName });
-    const info = es.externalId ? ctx.readerByExternalId.get(es.externalId) : undefined;
-    if (info) {
-      const label = locationLabelOf(info.location);
+    const label = LOCATION_LABEL[ctx.readerByExternalId.get(es.externalId)?.location ?? ''];
+    if (label) {
       const curLoc = await slotToComparable(plugin, ctx.refNameCache, await getSlotRichText(es.rem, SOURCE_SLOTS.location));
       if (nameKey(curLoc) !== nameKey(label))
         changes.push({ field: 'location', fromDisplay: displayValue(curLoc), toDisplay: label });
@@ -2222,6 +2284,7 @@ export async function computeSyncPlan(
     matchingHighlights,
     excludedByCategory,
     orphanDocNames: ctx.orphanDocNames,
+    doubledDocNames: ctx.doubledDocNames,
   };
 }
 
@@ -2240,7 +2303,8 @@ export interface ApplySelection {
 }
 
 export interface ApplyCallbacks {
-  onItemDone?: (id: string, ok: boolean) => void;
+  /** How a row went; `why` it failed, or what in it did. */
+  onItemDone?: (id: string, ok: boolean, why?: string) => void;
 }
 
 /** Write the changed slots for an existing source. */
@@ -2252,6 +2316,11 @@ async function applyUpdate(
   syncedAt: number
 ): Promise<void> {
   const { rem, source } = entry;
+  // Re-seed the RAW title on any update that carries a source (not just a rename): the display name is
+  // derived from this slot, so letting it drift makes the name-parsing fallback in the scan compound an
+  // old author into the title. FIRST: the next sync compares the name, so with a new name and the old title
+  // it had nothing to offer, and named the document back once Readwise no longer sent the source.
+  if (source) await setProp(rem, SOURCE_SLOTS.baseTitle, [baseTitleOf(source)]);
   for (const change of entry.changes) {
     if (!fields.has(change.field)) continue;
     switch (change.field) {
@@ -2284,22 +2353,19 @@ async function applyUpdate(
         break;
     }
   }
-  // Re-seed the RAW title on any update that carries a source (not just a rename): the display name is
-  // derived from this slot, so letting it drift makes the name-parsing fallback in the scan compound an
-  // old author into the title.
-  if (source) await setProp(rem, SOURCE_SLOTS.baseTitle, [baseTitleOf(source)]);
   await stampSyncedAt(rem, syncedAt);
 }
 
 /** Create one source doc + its eligible highlights; ledger holds only the highlights that succeeded.
  *  Returns the number of highlights that FAILED (left out of the ledger → re-staged next run) and
  *  whether the doc was enrolled in Incremental Everything (only when `entry.makeIncremental`).
- *  Order matters: the doc is parented under Sources/ and given its IDENTITY (powerup + userBookId)
- *  before anything else, so a failure part-way leaves a doc the next scan recognises — never a
- *  same-titled duplicate. On any failure the half-built doc is ROLLED BACK (removed; best effort — it
- *  sits under the Readwise root, which the manifest's Delete scope covers) so the create retries
- *  cleanly next run instead of leaving an orphan or double-copying highlights. This rollback of a doc
- *  created seconds earlier in the same failed operation is the one deliberate exception to add-only. */
+ *  Order matters. What is written only once — that it is a document, the summary, the note — comes before its ID: by that the next
+ *  sync knows the document, and then adds only properties and highlights to it, so a tab closed in between left it without a summary
+ *  for good. One that is left without its id is reported in the popup (`orphanDocNames`), and the source gets a whole one. Everything
+ *  else comes after the id, so that a doc which is kept is known. On a failure before the first highlight the half-built doc is ROLLED
+ *  BACK (removed; best effort — it sits under the Readwise root, which the manifest's Delete scope covers) so the create retries
+ *  cleanly next run instead of leaving an orphan. This rollback of a doc created seconds earlier in the same failed operation is
+ *  the one deliberate exception to add-only. */
 async function createSourceDoc(
   plugin: RNPlugin,
   ctx: SyncContext,
@@ -2308,26 +2374,43 @@ async function createSourceDoc(
   powerupRem: PluginRem,
   syncedAt: number,
   log?: SyncLog
-): Promise<{ hlFailed: number; enrolled: boolean; enrolFailed: boolean }> {
+): Promise<{ highlights: number; supplements: number; hlFailed: number; enrolled: boolean; enrolFailed: boolean }> {
   const s = entry.source;
   const rem = await plugin.rem.createRem();
   if (!rem) throw new Error('createRem returned undefined for a source');
-  const added = new Set<string>();
+  const ledger = new Set<string>(entry.unrecorded);
+  let highlights = 0;
+  let supplements = 0;
   // `readerWhenArchived` mode: a doc enrolled at its first sync gets its Location only once that
   // enrolment has been carried out — see the Location comment below.
   const holdLocation = entry.makeIncremental && ctx.incMode === 'readerWhenArchived';
-  /** How many ids the ledger slot holds: what the last SUCCESSFUL write recorded (review finding 3). */
-  let recorded = 0;
+  /** Once it is sure that the document stays. Its popular highlights belong here then, also those that failed. */
+  const isHere = (): void => {
+    for (const id of [entry.userBookId, ...entry.supplements.map((h) => h.book_id)]) if (id) ctx.areHere.set(id, rem._id);
+  };
   try {
     // Parent FIRST: under Sources/ (→ the Readwise root) the doc is deletable, so the rollback below
     // can always clean up — a bare createRem() lives outside the manifest's Delete scope.
-    await rem.setParent(parent, 0); // newest-first
+    await place(plugin, rem, parent, 0); // newest-first
     await rem.setText([entry.name]);
     await rem.addTag(powerupRem._id);
+    await rem.setIsDocument(true);
+    // Write-once body: summary then document_note, at EXPLICIT positions (setParent prepends by default). Skipped for a supplement
+    // document: those bullets would be reparented into the main document's Supplements section by the merge, masquerading as
+    // highlights next to the real summary.
+    if (!entry.isSupplementDoc) {
+      const body = [s.summary, s.document_note].map((text) => (text ?? '').trim()).filter(Boolean);
+      for (const [i, text] of body.entries()) await appendBodyBullet(plugin, rem, text, i);
+    }
+    if (ledger.size) await writeLedger(rem, ledger, log); // what the user has moved to another document counts as copied from the start
     await setProp(rem, SOURCE_SLOTS.userBookId, [String(s.user_book_id)]);
     await setProp(rem, SOURCE_SLOTS.baseTitle, [baseTitleOf(s)]);
+    // Popular highlights that the user had deleted with an older document, and has ticked again with this one, belong here from now on, whatever
+    // becomes of this sync: else what is missing of them would count as deleted again.
+    const again = entry.supplements.flatMap(({ book_id }) => (book_id && ctx.wereHere.has(book_id) ? [book_id] : []));
+    for (const id of again) ctx.areHere.set(id, rem._id);
+    if (again.length) await rememberSources(plugin, powerupRem, ctx, log);
     if (s.external_id) await setProp(rem, SOURCE_SLOTS.externalId, [s.external_id]);
-    await rem.setIsDocument(true);
 
     await writeAuthor(plugin, ctx, rem, (s.author ?? '').trim());
     await writeCategory(plugin, ctx, rem, categoryLabelOf(s));
@@ -2343,47 +2426,35 @@ async function createSourceDoc(
     await writeReadwiseUrls(plugin, rem, readwiseUrlsOf(s, ctx));
     await writeCover(plugin, rem, (s.cover_image_url ?? '').trim());
 
-    // Everything below is appended at an EXPLICIT position: setParent prepends by default, which
-    // would reverse Readwise's order and put the body below the highlights.
+    // The highlights too are appended at an EXPLICIT position, which keeps Readwise's order and the body above them.
     let pos = (await rem.getChildrenRem()).length;
-
-    // Write-once body: summary then document_note (the fresh doc has no other body children yet).
-    // Skipped for a supplement document: those bullets would be reparented into the main document's
-    // Supplements section by the merge, masquerading as highlights next to the real summary.
-    if (!entry.isSupplementDoc) {
-      const summary = (s.summary ?? '').trim();
-      if (summary) await appendBodyBullet(plugin, rem, summary, pos++);
-      const docNote = (s.document_note ?? '').trim();
-      if (docNote) await appendBodyBullet(plugin, rem, docNote, pos++);
-    }
-
     let hlFailed = 0;
     let sinceCheckpoint = 0;
     /** Write the ledger. A failure (after `writeLedger`'s own retry) THROWS: it stops the create, so no
      *  more than LEDGER_CHECKPOINT highlights go unrecorded (review finding 3, 2026-11-25). */
     const checkpoint = async (): Promise<void> => {
       try {
-        await writeLedger(rem, added, log);
+        await writeLedger(rem, ledger, log);
       } catch (err) {
         throw new Error(
-          `ledger checkpoint failed (${errMsg(err)}) — stopped after ${added.size} highlight(s), at most ${sinceCheckpoint} of them unrecorded`
+          `ledger checkpoint failed (${errMsg(err)}) — stopped after ${highlights + supplements} highlight(s), at most ${sinceCheckpoint} of them unrecorded`
         );
       }
-      recorded = added.size;
       sinceCheckpoint = 0;
     };
     for (const h of entry.eligible) {
       try {
         await addHighlight(plugin, rem, h, lookOf(ctx), pos, log);
         pos += 1; // only on success — a failed highlight removes itself, so the position is unchanged
-        added.add(String(h.id));
+        ledger.add(String(h.id));
+        highlights += 1;
         sinceCheckpoint += 1;
       } catch (err) {
         hlFailed += 1;
         log?.log('apply', `  highlight ${h.id} failed (will retry next run): ${errMsg(err)}`);
       }
       // OUTSIDE the per-highlight try: a failed checkpoint is not a failed highlight (the bullet is
-      // written and in `added`), and counting it as one tells the user to retry work that succeeded.
+      // written and in `ledger`), and counting it as one tells the user to retry work that succeeded.
       // It does stop the create (see `checkpoint`).
       if (sinceCheckpoint >= LEDGER_CHECKPOINT) await checkpoint();
       await yieldToHost(); // breathe between highlights too — one big book is otherwise a tight burst
@@ -2392,13 +2463,14 @@ async function createSourceDoc(
     // Supplemental highlights (Readwise's curated popular highlights for this source) go under a
     // `Supplements` header-1 rem at the bottom — never in a document of their own.
     if (entry.supplements.length) {
-      const supRem = await ensureSupplementsRem(plugin, rem, log);
+      const supRem = await ensureSupplementsRem(plugin, rem);
       let supPos = (await supRem.getChildrenRem()).length;
       for (const h of entry.supplements) {
         try {
           await addHighlight(plugin, supRem, h, lookOf(ctx), supPos, log);
           supPos += 1;
-          added.add(String(h.id));
+          ledger.add(String(h.id));
+          supplements += 1;
           sinceCheckpoint += 1;
         } catch (err) {
           hlFailed += 1;
@@ -2410,8 +2482,7 @@ async function createSourceDoc(
         await yieldToHost();
       }
     }
-    await writeLedger(rem, added, log);
-    recorded = added.size;
+    await writeLedger(rem, ledger, log);
     await stampSyncedAt(rem, syncedAt, log);
     // Decided at plan time (and shown on the row): every create in `always` mode; in
     // `readerWhenArchived` mode all but a Reader source still being read (or one the sweep missed).
@@ -2442,38 +2513,25 @@ async function createSourceDoc(
       enrolled = r === 'enrolled';
       enrolFailed = r === 'failed';
     }
-    return { hlFailed, enrolled, enrolFailed };
+    isHere();
+    return { highlights, supplements, hlFailed, enrolled, enrolFailed };
   } catch (err) {
-    // Once highlights have landed, KEEP the doc whenever its ledger can be written (review finding,
-    // 2026-11-24). Rolling back threw away finished work — a late throw (the Supplements header, say)
-    // deleted a complete book — and one remove() of a big doc raises RemNote's "type 'delete' to
-    // confirm" dialog, which a plugin cannot answer: the call HANGS, and so does the apply. The doc has
-    // its identity already (written before any highlight), so the next sync finds it and adds only what
-    // its ledger lacks. If the ledger cannot be written now, the slot still holds what the last checkpoint
-    // recorded: keep the doc when one landed — a failed checkpoint stops the create, so at most
-    // LEDGER_CHECKPOINT highlights are unrecorded and copied again next run (review finding 3,
-    // 2026-11-25; the old test, "at least LEDGER_CHECKPOINT added", assumed checkpoints that may have
-    // failed) — and roll it back when none did: it is SMALL then (no more than LEDGER_CHECKPOINT
-    // highlights), far below that dialog, and keeping it would re-copy every highlight next run.
-    let keep = false;
-    if (added.size) {
-      try {
-        await writeLedger(rem, added, log);
-        keep = true;
-      } catch {
-        keep = recorded > 0;
-      }
-    }
+    // Once highlights have landed, KEEP the doc (review finding, 2026-11-24). Rolling back threw away finished work — a late throw (the
+    // Supplements header, say) deleted a complete book — and one remove() of a big doc raises RemNote's "type 'delete' to confirm"
+    // dialog, which a plugin cannot answer: the call HANGS, and so does the apply. The next sync finds the doc by its id and adds what is
+    // missing; what is there it knows from the ledger or, if that can't be written now either, by the 📌.
+    const keep = highlights + supplements > 0;
     if (keep) {
-      log?.log('apply', `  kept the doc for "${entry.name}" (${added.size} highlight(s) already copied) — the next sync adds what is missing.`);
+      isHere();
+      await writeLedger(rem, ledger, log).catch(() => undefined);
+      log?.log('apply', `  kept the doc for "${entry.name}" (${highlights + supplements} highlight(s) already copied) — the next sync adds what is missing.`);
       // `always` mode has no first-sync retry, so a kept doc would be enrolled only once it gains another
       // highlight: enrol it now (review finding 5, 2026-11-25). In `readerWhenArchived` mode its Location
       // was held back, so the next sync offers it as an unfinished first sync instead.
       if (entry.makeIncremental && !holdLocation) await makeIncremental(plugin, rem, ctx, log);
     } else {
       try {
-        // Nothing copied yet, or a few and none recorded: the doc is small — properties, body bullets and
-        // no more than LEDGER_CHECKPOINT highlights — so one remove() is safe.
+        // Nothing copied yet: the doc is small — properties and body bullets — so one remove() is safe.
         // remove() DOES cascade inside the manifest's delete scope — verified 2026-09-05 by removing a
         // real source document: its highlight bullet, that bullet's note child and all seven property
         // rems were gone afterwards. (An earlier note here claimed the opposite; that probe had used a
@@ -2489,19 +2547,23 @@ async function createSourceDoc(
   }
 }
 
-/** Append selected new highlights to an existing source; grow its ledger with only the ones that wrote. */
+/** Append selected new highlights to an existing source, and grow its ledger with only the ones that wrote. Its own go at the end, but
+ *  above the `Supplements` header; `popular` ones (supplementals) at the bottom of that section, which is created on first use. Both share
+ *  the one ledger: Readwise highlight ids are unique. */
 async function applyAddHighlights(
   plugin: RNPlugin,
-  rem: PluginRem,
+  ctx: SyncContext,
+  { rem, unrecorded }: Missing & { rem: PluginRem },
   highlights: ReadwiseHighlight[],
+  popular: boolean,
   syncedAt: number,
-  look: HighlightLook,
   log?: SyncLog
 ): Promise<{ added: number; failed: number }> {
   const ledger = await readLedger(rem, log);
-  // Append at the end but ABOVE the `Supplements` header, so that section stays last. Inserting at a
-  // fixed index shifts the header right each time, keeping both orders correct.
-  let pos = await ownHighlightStart(rem);
+  for (const id of unrecorded) ledger.add(id);
+  // Inserting the own ones at a fixed index shifts the header right each time, keeping both orders correct.
+  const parent = popular ? await ensureSupplementsRem(plugin, rem) : rem;
+  let pos = popular ? (await parent.getChildrenRem()).length : await ownHighlightStart(rem);
   let added = 0;
   let failed = 0;
   let sinceCheckpoint = 0;
@@ -2509,9 +2571,10 @@ async function applyAddHighlights(
     const h = highlights[i];
     if (ledger.has(String(h.id))) continue;
     try {
-      await addHighlight(plugin, rem, h, look, pos, log);
+      await addHighlight(plugin, parent, h, lookOf(ctx), pos, log);
       pos += 1;
       ledger.add(String(h.id));
+      if (h.book_id) ctx.areHere.set(h.book_id, rem._id);
       added += 1;
       sinceCheckpoint += 1;
     } catch (err) {
@@ -2534,59 +2597,7 @@ async function applyAddHighlights(
     await writeLedger(rem, ledger, log);
   } catch (err) {
     // The highlights ARE in RemNote but (no more than LEDGER_CHECKPOINT of them) not recorded — say so.
-    log?.log('apply', `  WARNING: the ledger for this source could not be written (${errMsg(err)}); up to ${sinceCheckpoint} just-added highlight(s) are unrecorded and would be re-added (duplicated) next run — delete the last ${sinceCheckpoint} bullet(s) first, or re-run and remove the duplicates.`);
-    throw err;
-  }
-  await stampSyncedAt(rem, syncedAt, log);
-  return { added, failed };
-}
-
-/** Append supplemental highlights under an EXISTING source doc's `Supplements` header (created on
- *  first use, as the last child). They share the source's ledger — Readwise highlight ids are unique,
- *  so one ledger covers the doc's own highlights and its supplements. */
-async function applyAddSupplements(
-  plugin: RNPlugin,
-  rem: PluginRem,
-  highlights: ReadwiseHighlight[],
-  syncedAt: number,
-  look: HighlightLook,
-  log?: SyncLog
-): Promise<{ added: number; failed: number }> {
-  const ledger = await readLedger(rem, log);
-  const supRem = await ensureSupplementsRem(plugin, rem, log);
-  let pos = (await supRem.getChildrenRem()).length; // new supplements go at the BOTTOM of the section
-  let added = 0;
-  let failed = 0;
-  let sinceCheckpoint = 0;
-  for (let i = 0; i < highlights.length; i += 1) {
-    const h = highlights[i];
-    if (ledger.has(String(h.id))) continue;
-    try {
-      await addHighlight(plugin, supRem, h, look, pos, log);
-      pos += 1;
-      ledger.add(String(h.id));
-      added += 1;
-      sinceCheckpoint += 1;
-    } catch (err) {
-      failed += 1;
-      log?.log('apply', `  supplement ${h.id} failed (will retry next run): ${errMsg(err)}`);
-    }
-    // OUTSIDE the try: a failed checkpoint is not a failed supplement — but it stops the row.
-    if (sinceCheckpoint >= LEDGER_CHECKPOINT) {
-      try {
-        await writeLedger(rem, ledger, log);
-        sinceCheckpoint = 0;
-      } catch (err) {
-        failed += stopAfterFailedCheckpoint(highlights, i, ledger, err, log);
-        break;
-      }
-    }
-    await yieldToHost();
-  }
-  try {
-    await writeLedger(rem, ledger, log);
-  } catch (err) {
-    log?.log('apply', `  WARNING: the ledger for this source could not be written (${errMsg(err)}); up to ${sinceCheckpoint} just-added supplement(s) are unrecorded and would be re-added (duplicated) next run — delete the last ${sinceCheckpoint} bullet(s) under Supplements first.`);
+    log?.log('apply', `  WARNING: the ledger for this source could not be written (${errMsg(err)}): the last ${sinceCheckpoint} highlight(s) are not recorded. The next sync knows them by their 📌, unless you delete one before.`);
     throw err;
   }
   await stampSyncedAt(rem, syncedAt, log);
@@ -2629,12 +2640,14 @@ export async function applySyncPlan(
   enrolFailed: number;
   failed: number;
 }> {
-  const onItemDone = callbacks.onItemDone ?? (() => {});
+  const onItemDone = (id: string, ok: boolean, why?: string): void => {
+    log?.log('apply', `  ${id} ${ok ? 'done' : 'FAILED'}${why ? ` (${why})` : ''}`);
+    callbacks.onItemDone?.(id, ok, why);
+  };
+  const partly = (n: number): string | undefined => (n ? `${n} highlight${n === 1 ? '' : 's'} failed` : undefined);
   const powerupRem = await findPowerup(plugin, SOURCE_POWERUP);
   if (!powerupRem) {
-    const msg =
-      'Readwise Source powerup is not registered — reload the plugin (toggle it off/on in Settings → ' +
-      'Plugins → Build) and try again. No changes were made.';
+    const msg = `${notRegistered('Readwise Source')} No changes were made.`;
     log?.log('apply', `ERROR (precondition): ${msg}`);
     throw new Error(msg);
   }
@@ -2665,6 +2678,33 @@ export async function applySyncPlan(
 
   log?.section('Apply');
 
+  // The preview can be minutes old, and another window or device may have synced or tidied up since. A document that is gone would swallow
+  // what is written to it (RemNote moves a rem into a deleted one without a word, and moves nothing), and one that has been made since would
+  // be there twice. Either stops its row (random weeks, 2026-12-25). For papers, `applyPaper` does the same.
+  const isThere = async (...rems: PluginRem[]): Promise<void> => {
+    for (const rem of rems) if (!(await plugin.rem.findOne(rem._id))) throw new Error('its document is gone since the preview — press Refresh');
+  };
+  /** What the documents made since hold: their source, and their highlights (popular ones can be in the book's by now). */
+  let madeSince: Set<string> | undefined;
+  const isNew = async ({ userBookId, eligible, supplements }: SourceCreateEntry): Promise<void> => {
+    if (!madeSince) {
+      const held = new Set<string>();
+      // Also one that was made since and is deleted already.
+      for (const id of (await readWereHere(plugin, powerupRem, log)).keys()) if (!ctx.wereHere.has(id) && !ctx.areHere.has(id)) held.add(`source ${id}`);
+      for (const doc of await powerupRem.taggedRem()) {
+        if (ctx.knownDocs.has(doc._id)) continue;
+        held.add(`source ${await readSlotStrict(doc, SOURCE_SLOTS.userBookId)}`);
+        for (const id of await readLedger(doc, log)) held.add(id);
+      }
+      madeSince = held;
+    }
+    const seen = madeSince;
+    if (seen.has(`source ${userBookId}`) || [...eligible, ...supplements].some((h) => seen.has(String(h.id))))
+      throw new Error('its document has been made since the preview — press Refresh');
+  };
+
+  await rememberSources(plugin, powerupRem, ctx, log);
+
   // Housekeeping FIRST, but only for the rows the user ticked: fold same-name duplicate lookup rems so
   // the writes below reference one canonical rem each. The lookup caches were filled while planning
   // against the pre-fold tree, so drop them — a cached entry could point at a rem this just removed.
@@ -2677,14 +2717,13 @@ export async function applySyncPlan(
       } catch (err) {
         failed += 1;
         log?.log('apply', `FOLD FAILED for duplicate "${dup.name}" under ${dup.docName}: ${errMsg(err)}`);
-        onItemDone(dup.id, false);
+        onItemDone(dup.id, false, errMsg(err));
       }
       await yieldToHost();
     }
     ctx.lookupCache.clear();
     ctx.childNameMaps.clear();
   }
-
 
   // A doc with a TICKED make-incremental row has its Location written by THAT row, after the enrolment
   // worked — the stored Location is what tells the next sync whether the doc has moved into the
@@ -2703,13 +2742,14 @@ export async function applySyncPlan(
       if (!fields.size) continue;
     }
     try {
+      await isThere(entry.rem);
       await applyUpdate(plugin, ctx, entry, fields, syncedAt);
       updated += 1;
       onItemDone(entry.id, true);
     } catch (err) {
       failed += 1;
       log?.log('apply', `UPDATE FAILED for ${entry.name}: ${errMsg(err)}`);
-      onItemDone(entry.id, false);
+      onItemDone(entry.id, false, errMsg(err));
     }
     await yieldToHost(); // let the widget iframe paint/GC between items (avoids the OOM frame-crash)
   }
@@ -2717,7 +2757,8 @@ export async function applySyncPlan(
   for (const { entry, highlightIds } of selection.toAddHighlights) {
     try {
       const picked = entry.highlights.filter((h) => highlightIds.has(h.id));
-      const { added, failed: hlFailed } = await applyAddHighlights(plugin, entry.rem, picked, syncedAt, lookOf(ctx), log);
+      await isThere(entry.rem);
+      const { added, failed: hlFailed } = await applyAddHighlights(plugin, ctx, entry, picked, false, syncedAt, log);
       highlightsAdded += added;
       highlightsFailed += hlFailed;
       // The original "earned new content" rule, decided at plan time (`entry.makeIncremental`): an
@@ -2725,11 +2766,11 @@ export async function applySyncPlan(
       // `readerWhenArchived` doc is enrolled once, at its first sync or on its move into the Archive).
       // makeIncremental re-checks for a doc already incremental or dismissed, and never throws.
       if (added > 0 && entry.makeIncremental) countEnrolment(await makeIncremental(plugin, entry.rem, ctx, log));
-      onItemDone(entry.id, true);
+      onItemDone(entry.id, true, partly(hlFailed));
     } catch (err) {
       failed += 1;
       log?.log('apply', `ADD-HIGHLIGHTS FAILED for ${entry.name}: ${errMsg(err)}`);
-      onItemDone(entry.id, false);
+      onItemDone(entry.id, false, errMsg(err));
     }
     await yieldToHost(); // let the widget iframe paint/GC between items (avoids the OOM frame-crash)
   }
@@ -2737,16 +2778,17 @@ export async function applySyncPlan(
   for (const { entry, highlightIds } of selection.toAddSupplements) {
     try {
       const picked = entry.highlights.filter((h) => highlightIds.has(h.id));
-      const { added, failed: hlFailed } = await applyAddSupplements(plugin, entry.rem, picked, syncedAt, lookOf(ctx), log);
+      await isThere(entry.rem);
+      const { added, failed: hlFailed } = await applyAddHighlights(plugin, ctx, entry, picked, true, syncedAt, log);
       supplementsAdded += added;
       highlightsFailed += hlFailed;
       // Same enrolment rule as own-highlights: a source that just earned content gets enrolled.
       if (added > 0 && entry.makeIncremental) countEnrolment(await makeIncremental(plugin, entry.rem, ctx, log));
-      onItemDone(entry.id, true);
+      onItemDone(entry.id, true, partly(hlFailed));
     } catch (err) {
       failed += 1;
       log?.log('apply', `ADD-SUPPLEMENTS FAILED for ${entry.name}: ${errMsg(err)}`);
-      onItemDone(entry.id, false);
+      onItemDone(entry.id, false, errMsg(err));
     }
     await yieldToHost();
   }
@@ -2760,32 +2802,35 @@ export async function applySyncPlan(
       if (!remembered) failed += 1;
       if (added && heading && picked.entry.makeIncremental)
         countEnrolment(await makeIncremental(plugin, heading, ctx, log, enrolPaperHeading));
-      onItemDone(picked.entry.id, remembered && !hlFailed);
+      const unrecorded = remembered ? undefined : 'copied, but its heading could not record it: the next sync goes by the 📌';
+      onItemDone(picked.entry.id, remembered && !hlFailed, partly(hlFailed) ?? unrecorded);
     } catch (err) {
       failed += 1;
       log?.log('apply', `PAPER FAILED for ${picked.entry.name}: ${errMsg(err)}`);
-      onItemDone(picked.entry.id, false);
+      onItemDone(picked.entry.id, false, errMsg(err));
     }
     await yieldToHost();
   }
 
-  if (selection.toCreateSources.length) {
-    const parent = await ensureSourcesParent(plugin);
-    for (const entry of selection.toCreateSources) {
-      try {
-        const r = await createSourceDoc(plugin, ctx, entry, parent, powerupRem, syncedAt, log);
-        highlightsFailed += r.hlFailed;
-        if (r.enrolled) madeIncremental += 1;
-        if (r.enrolFailed) enrolFailed += 1;
-        created += 1;
-        onItemDone(entry.id, true);
-      } catch (err) {
-        failed += 1;
-        log?.log('apply', `CREATE FAILED for ${entry.name}: ${errMsg(err)}`);
-        onItemDone(entry.id, false);
-      }
-      await yieldToHost(); // let the widget iframe paint/GC between items (avoids the OOM frame-crash)
+  let parent: PluginRem | undefined;
+  for (const entry of selection.toCreateSources) {
+    try {
+      await isNew(entry);
+      parent = parent ?? (await ensureSourcesParent(plugin)); // in here: a failure is this row's, and doesn't end the apply
+      const r = await createSourceDoc(plugin, ctx, entry, parent, powerupRem, syncedAt, log);
+      highlightsAdded += r.highlights;
+      supplementsAdded += r.supplements;
+      highlightsFailed += r.hlFailed;
+      if (r.enrolled) madeIncremental += 1;
+      if (r.enrolFailed) enrolFailed += 1;
+      created += 1;
+      onItemDone(entry.id, true, partly(r.hlFailed));
+    } catch (err) {
+      failed += 1;
+      log?.log('apply', `CREATE FAILED for ${entry.name}: ${errMsg(err)}`);
+      onItemDone(entry.id, false, errMsg(err));
     }
+    await yieldToHost(); // let the widget iframe paint/GC between items (avoids the OOM frame-crash)
   }
 
   // Merges run LAST: a supplement document may be folded into a main document created moments ago in
@@ -2793,12 +2838,13 @@ export async function applySyncPlan(
   for (const move of selection.toMergeSupplementDocs) {
     try {
       merged += await foldSupplementDoc(plugin, move, log);
+      ctx.areHere.set(move.userBookId, move.targetRem._id);
       mergedDocs += 1;
       onItemDone(move.id, true);
     } catch (err) {
       failed += 1;
       log?.log('apply', `MERGE FAILED for "${move.supplementName}": ${errMsg(err)}`);
-      onItemDone(move.id, false);
+      onItemDone(move.id, false, errMsg(err));
     }
     await yieldToHost();
   }
@@ -2812,6 +2858,7 @@ export async function applySyncPlan(
   for (const entry of selection.toMakeIncremental ?? []) {
     const held = heldLocation.get(entry.rem._id);
     try {
+      if (entry.reason !== 'paper') await isThere(entry.rem); // (a paper's heading is looked up again by `enrolPaperHeading`)
       log?.log(
         'apply',
         `Making "${entry.name}" incremental (${
@@ -2830,12 +2877,12 @@ export async function applySyncPlan(
         'apply',
         `MAKE-INCREMENTAL FAILED for ${entry.name}: ${errMsg(err)} — nothing was recorded, so the next sync offers it again.`
       );
-      onItemDone(entry.id, false);
+      onItemDone(entry.id, false, errMsg(err));
       if (held?.alone) {
         // Its one ticked field — this Location — was not written either: count it, as its ❌ shows
         // (review finding 6, 2026-11-25).
         failed += 1;
-        onItemDone(held.entry.id, false);
+        onItemDone(held.entry.id, false, errMsg(err));
       }
       await yieldToHost();
       continue;
@@ -2855,11 +2902,13 @@ export async function applySyncPlan(
       log?.log('apply', `  enrolled, but its Location could not be written (${errMsg(err)}) — the next sync updates it.`);
       if (held?.alone) {
         failed += 1;
-        onItemDone(held.entry.id, false);
+        onItemDone(held.entry.id, false, errMsg(err));
       }
     }
     await yieldToHost();
   }
+
+  await rememberSources(plugin, powerupRem, ctx, log);
 
   log?.log(
     'apply',
@@ -2896,10 +2945,10 @@ export async function applySyncPlan(
  *  (`toMergeSupplementDocs`) and applied by `foldSupplementDoc`. */
 export interface SupplementMerge {
   id: string; // `mg:<remId>`
+  /** The supplemental's, not the book's. */
+  userBookId: number;
   supplementName: string;
   supplementRem: PluginRem;
-  /** The Readwise book id it holds — two holding docs sharing one are never folded in the same run. */
-  supplementBookId: number;
   targetName: string;
   targetRem: PluginRem;
   /** Ledger ids that will be merged into the main document. The popup shows this rather than how many
@@ -2918,56 +2967,84 @@ async function movableChildren(rem: PluginRem): Promise<PluginRem[]> {
   return out;
 }
 
+/** The values of a `Tags` property: what stands between its commas. */
+const valuesOf = (rt: RichTextInterface | undefined): RichTextInterface =>
+  (rt ?? []).filter((el) => !/^[\s,]*$/.test(typeof el === 'string' ? el : el.i === 'm' ? el.text : '-'));
+
 /**
  * Fold ONE supplement document into its main document: REPARENT every bullet under the main doc's
  * `Supplements` header (created on first use), merge the ledgers, then remove the emptied document.
  * Bullets are MOVED, not copied, so user edits, tags and flashcards keep their rem identity and
- * scheduling. A document that still holds bullets afterwards is LEFT ALONE (never removed). Returns
- * the number of bullets moved; throws if anything fails (the caller counts the row as failed and the
- * document stays put, so the fold is simply retried next run). Applies the sync's
+ * scheduling. So does what the user put on the document itself (review, 2026-12-25): the values in `Tags` and every reference to it go
+ * to the main document; a tag, another name, a source or a back side can't be moved, so with one of them nothing is merged. The document
+ * is removed only when nothing is left on it. Returns the number of bullets moved; throws if anything fails (the caller counts
+ * the row as failed and the document stays put, so the fold is simply retried next run). Applies the sync's
  * `toMergeSupplementDocs` rows.
  */
 async function foldSupplementDoc(
   plugin: RNPlugin,
-  move: SupplementMerge,
+  { supplementRem: from, supplementName, targetRem: to, targetName }: SupplementMerge,
   log?: SyncLog
 ): Promise<number> {
+  /** Both documents are there, and deleting this one would lose nothing. Looked at again between the steps, as a fold of entries does. */
+  const nothingInTheWay = async (): Promise<void> => {
+    const [now, main] = [await plugin.rem.findOne(from._id), await plugin.rem.findOne(to._id)];
+    if (!now || !main) throw new Error('one of the two documents is gone by now — press Refresh');
+    if (now.parent !== from.parent) throw new Error('it has been moved since the preview — press Refresh'); // where it is now it can't be deleted, perhaps
+    // Powerups don't count: this plugin's own, and Incremental Everything's, whose history goes with the document (accepted by the user on 2026-12-23).
+    const tags = await Promise.all((await now.getTagRems()).map((tag) => tag.isPowerup()));
+    const others = await Promise.all([now.getAliases(), now.getSources(), now.taggedRem()]);
+    if (tags.includes(false) || others.flat().length || now.backText?.length)
+      throw new Error('it has a tag, another name, a source or a back side, or is used as a tag, which would be lost: move that to the other document first');
+  };
+  await nothingInTheWay();
+
+  // The ledgers FIRST: what is recorded in the main document isn't copied again, whatever becomes of the rest. (Written after the moves,
+  // it was missing when a closed tab had cut them short and the emptied document was then deleted by hand: every highlight came twice.)
+  // These reads MUST be strict: a swallowed failure would read as an empty ledger, and writing that back would erase the main
+  // document's entire dedup record.
+  const targetLedger = await readLedger(to, log);
+  for (const id of await readLedger(from, log)) targetLedger.add(id);
+  await writeLedger(to, targetLedger, log);
+
   let bullets = 0;
-  const supRem = await ensureSupplementsRem(plugin, move.targetRem, log);
-  let pos = (await supRem.getChildrenRem()).length; // append below anything already there
-  for (const child of await movableChildren(move.supplementRem)) {
+  await nothingInTheWay();
+  const supRem = await ensureSupplementsRem(plugin, to);
+  const already = await supRem.getChildrenRem();
+  const pins = new Set(already.map(pinOf).filter(Boolean));
+  /** Before anything on the document itself is touched, and last of all: a note may just have been typed there. */
+  const allMoved = async (): Promise<void> => {
+    const left = await movableChildren(from);
+    if (left.length && left.every((child) => pins.has(pinOf(child))))
+      throw new Error(`${left.length} of its highlights are in "${targetName}" already, so it stays: move what is yours on it, then delete it by hand`);
+    if (left.length) throw new Error(`${left.length} bullet(s) are still on it, so it was not deleted — press Refresh`);
+  };
+  let pos = already.length; // append below anything already there
+  for (const child of await movableChildren(from)) {
+    if (pins.has(pinOf(child))) continue; // two devices can make two documents for one supplemental: the second has the same ones
     await child.setParent(supRem, pos);
     pos += 1;
     bullets += 1;
     await yieldToHost();
   }
+  await allMoved();
 
-  // Merge ledgers BEFORE removing the document, so a failure can't lose the dedup record. These reads
-  // MUST be strict: a swallowed failure would read as an empty ledger, and writing that back would
-  // erase the main document's entire dedup record just before the other copy is deleted.
-  const targetLedger = await readLedger(move.targetRem, log);
-  const suppLedger = await readLedger(move.supplementRem, log);
-  for (const id of suppLedger) targetLedger.add(id);
-  await writeLedger(move.targetRem, targetLedger, log);
-
-  // Bullets moved but never recorded are the ones the NEXT run can copy again (the deferral this design
-  // accepts). Bounded by LEDGER_CHECKPOINT, but say so rather than let it happen silently. A legacy
-  // holding doc also carries body bullets, so this can over-report — hence "up to".
-  if (bullets > suppLedger.size)
-    log?.log(
-      'apply',
-      `  NOTE: "${move.supplementName}" moved ${bullets} bullet(s) but recorded only ${suppLedger.size} — up to ${bullets - suppLedger.size} may be copied again on the next sync; delete any duplicate under "${move.targetName}" → Supplements.`
-    );
-
-  const left = await movableChildren(move.supplementRem);
-  if (left.length === 0) {
-    await move.supplementRem.remove();
-    log?.log('apply', `Folded "${move.supplementName}" into "${move.targetName}" and removed the empty document.`);
-  } else {
-    log?.log(
-      'apply',
-      `Folded "${move.supplementName}" into "${move.targetName}", but ${left.length} bullet(s) remain — the document was NOT removed; check it and delete it by hand.`
-    );
+  const tagsOf = async (rem: PluginRem): Promise<RichTextInterface> => (await rem.getPowerupPropertyAsRichText(SOURCE_POWERUP, SOURCE_SLOTS.tags)) ?? [];
+  const missingTags = async (): Promise<RichTextInterface> => {
+    const which = (el: RichTextInterface[number]): string => (typeof el !== 'string' && el.i === 'q' ? el._id : JSON.stringify(el));
+    const there = new Set(valuesOf(await tagsOf(to)).map(which));
+    return valuesOf(await tagsOf(from)).filter((el) => !there.has(which(el)));
+  };
+  const tags = await missingTags();
+  if (tags.length) {
+    await setProp(to, SOURCE_SLOTS.tags, tags.reduce<RichTextInterface>((all, el) => (all.length ? [...all, ',', el] : [el]), await tagsOf(to)));
+    if ((await missingTags()).length) throw new Error(`its Tags could not be moved to "${targetName}"`);
   }
+
+  await nothingInTheWay();
+  await repointReferences(plugin, from, to);
+  await allMoved();
+  await from.remove();
+  log?.log('apply', `Folded "${supplementName}" into "${targetName}" and removed the empty document.`);
   return bullets;
 }

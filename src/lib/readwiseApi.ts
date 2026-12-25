@@ -23,8 +23,16 @@ const MAX_RETRIES = 5;
 /** Reader (v3) is 20 req/min — pace pages ~1 per 3.2s to stay under the limit (20 in any rolling minute). */
 const READER_PAGE_DELAY_MS = 3200;
 
-/** Reports fetch progress to the UI: sources kept, highlights seen, and the library total (0 if unknown). */
-export type FetchProgressFn = (sources: number, highlights: number, total: number) => void;
+/** Longer than this Readwise isn't waited for. */
+const MAX_WAIT_MS = 2 * 60 * 1000;
+
+/** What a fetch tells the UI: how far it is, and that it waits before it tries again. */
+interface FetchOpts<Progress> {
+  onProgress?: Progress;
+  onWait?: (seconds: number) => void;
+  log?: SyncLog;
+  signal?: AbortSignal;
+}
 
 /**
  * Build an Error that's ALREADY been surfaced to the user via `plugin.app.toast`. The popup's catch
@@ -67,14 +75,23 @@ const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 
+/** The token from the settings, '' if there is none. What isn't a plain character came along when it was copied (a space, a quotation mark, one that
+ *  can't be seen): a browser refuses to send that, which looks like being offline. */
+export async function getToken(plugin: RNPlugin): Promise<string> {
+  return ((await plugin.settings.getSetting<string>(SETTINGS.apiKey)) ?? '').replace(/[^\w-]/g, '');
+}
+
+/** Show a message. Nothing waits for it, and its failure is no failure of what it is about. */
+export const say = (plugin: RNPlugin, text: string): void => void plugin.app.toast(text).catch(() => undefined);
+
 /** Read + validate the Readwise token. Throws (after a toast) if missing. */
 async function readToken(plugin: RNPlugin, log?: SyncLog): Promise<string> {
-  const token = (await plugin.settings.getSetting<string>(SETTINGS.apiKey))?.trim();
+  const token = await getToken(plugin);
   // Never log the token itself — only whether it's set and how long it is.
   log?.log('fetch', `Token setting: ${token ? `present (${token.length} chars)` : '(missing)'}`);
   if (!token) {
     const msg = 'Set your Readwise access token in the plugin settings first (readwise.io/access_token).';
-    await plugin.app.toast(msg);
+    say(plugin, msg);
     throw toastedError(msg);
   }
   return token;
@@ -99,9 +116,16 @@ export async function verifyToken(token: string): Promise<TokenCheck> {
   }
 }
 
+/** How often a request that gets no answer at all is tried again. Fewer than MAX_RETRIES: it can also mean being offline. */
+const MAX_DROPS = 3;
+
 interface GetOpts {
+  /** Try again when no answer came. Set once Readwise has answered in this fetch, so that being offline is said at once. */
+  retryDrops?: boolean;
   /** Aborting it cancels the request (and any backoff sleep) with an AbortError. */
   signal?: AbortSignal;
+  /** Called before it waits to try again. */
+  onWait?: (seconds: number) => void;
   /** Toast a non-OK failure before throwing (default true). Best-effort callers that surface the
    *  error themselves pass false, so the user doesn't see a scary toast for a non-fatal problem. */
   toast?: boolean;
@@ -112,7 +136,9 @@ interface GetOpts {
  * by sleeping then re-issuing the SAME request, capped at `MAX_RETRIES`. A 502/503/504 — a passing
  * hiccup on Readwise's side — is retried the same way (since 2026-11-25, REMINDERS.md R-017; it used to
  * fail the whole export, or cut the Reader sweep short). 401 → toasted + thrown; other non-OK (a 500
- * included: not a known-transient error) → toasted + thrown (unless `toast:false`). Returns the JSON.
+ * included: not a known-transient error) → toasted + thrown (unless `toast:false`). A request that gets no whole answer (a connection
+ * that drops, a page that breaks off; a browser also shows some of a gateway's errors only like this) is tried again too, given
+ * `retryDrops`: one of the fifty of a sweep used to cut it short. Returns the JSON.
  */
 async function getJson<T>(
   plugin: RNPlugin,
@@ -122,20 +148,41 @@ async function getJson<T>(
   log?: SyncLog,
   opts: GetOpts = {}
 ): Promise<T> {
-  const { signal, toast = true } = opts;
+  const { signal, toast = true, retryDrops = false, onWait } = opts;
+  const fail = async (msg: string): Promise<never> => {
+    log?.log(scope, `ERROR: ${msg}`);
+    if (!toast) throw new Error(msg);
+    say(plugin, msg);
+    throw toastedError(msg);
+  };
+  let drops = 0;
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(url, { headers: { Authorization: `Token ${token}` }, signal });
-    if (res.ok) return (await res.json()) as T;
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { Authorization: `Token ${token}` }, signal });
+      if (res.ok) return (await res.json()) as T;
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      const why = err instanceof Error ? err.message : String(err);
+      if (!retryDrops || drops >= MAX_DROPS) return fail(`No answer from Readwise (${why}) — are you online?`);
+      drops += 1;
+      log?.log(scope, `No answer from Readwise (${why}); retry ${drops}/${MAX_DROPS} after ${drops * 8}s.`);
+      onWait?.(drops * 8);
+      await sleep(drops * 8000, signal);
+      continue;
+    }
     const serverHiccup = res.status === 502 || res.status === 503 || res.status === 504;
     if ((res.status === 429 || serverHiccup) && attempt < MAX_RETRIES) {
       const retryAfter = Number.parseInt(res.headers.get('Retry-After') ?? '', 10);
       // Browsers usually hide Retry-After (CORS), so fall back to a growing backoff that can outlast
       // the API's rolling 1-minute window (and most of a server restart).
       const waitMs = (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : (attempt + 1) * 8) * 1000;
+      if (waitMs > MAX_WAIT_MS) return fail(`Readwise asks to wait ${Math.ceil(waitMs / 60000)} minutes (HTTP ${res.status}) — try again then.`);
       log?.log(
         scope,
         `${serverHiccup ? `Readwise server error (HTTP ${res.status})` : 'Rate limited (429)'}; retry ${attempt + 1}/${MAX_RETRIES} after ${waitMs}ms.`
       );
+      onWait?.(waitMs / 1000);
       await sleep(waitMs, signal);
       continue;
     }
@@ -146,24 +193,33 @@ async function getJson<T>(
           ? 'Readwise is rate-limiting requests (HTTP 429, retries exhausted) — wait a minute, then try again.'
           : serverHiccup
             ? `Readwise's servers are having trouble (HTTP ${res.status}, retries exhausted) — try again in a few minutes.`
-            : `Readwise request failed: HTTP ${res.status} ${res.statusText}.`;
-    log?.log(scope, `ERROR: ${msg}`);
-    if (!toast) throw new Error(msg);
-    await plugin.app.toast(msg);
-    throw toastedError(msg);
+            : `Readwise request failed: ${`HTTP ${res.status} ${res.statusText}`.trim()}.`;
+    return fail(msg);
   }
+}
+
+/** The list in an answer. An answer without one is not an empty library. */
+function resultsOf<T>(data: { results?: T[] | null }): T[] {
+  if (!Array.isArray(data?.results)) throw new Error('Readwise sent an answer without a list in it — try again in a few minutes.');
+  return data.results;
+}
+/** Where the next page is, or null after the last. A cursor that comes back would be followed for ever. */
+function nextCursor(data: { nextPageCursor?: string | null }, cursor: string | null): string | null {
+  const next = data.nextPageCursor || null;
+  if (next && next === cursor) throw new Error('Readwise sent the same page again — try again in a few minutes.');
+  return next;
 }
 
 /**
  * Fetch EVERY source (with its highlights) from the v2 export endpoint, paginating via
- * `nextPageCursor`. Calls `onProgress` after each page; the first page's `count` is the library source
- * total. Returns the full source list plus that reported total. Throws on failure (toasted) or abort.
+ * `nextPageCursor`. Calls `onProgress` after each page, with the sources and highlights so far. (How many there are in all nobody says:
+ * an answer's `count` is the number of highlights on that page.) Throws on failure (toasted) or abort.
  */
 export async function fetchExport(
   plugin: RNPlugin,
-  opts: { onProgress?: FetchProgressFn; log?: SyncLog; signal?: AbortSignal }
-): Promise<{ sources: ReadwiseSource[]; reportedTotal: number }> {
-  const { onProgress, log, signal } = opts;
+  opts: FetchOpts<(sources: number, highlights: number) => void>
+): Promise<{ sources: ReadwiseSource[] }> {
+  const { onProgress, onWait, log, signal } = opts;
   const token = await readToken(plugin, log);
   log?.section('Fetch from Readwise (v2 export)');
   log?.log('fetch', 'Full export.');
@@ -172,7 +228,6 @@ export async function fetchExport(
   // for one book would become two create rows sharing a single selection id — one tick, two documents.
   const byBookId = new Map<number, ReadwiseSource>();
   let highlightCount = 0;
-  let reportedTotal = 0;
   let cursor: string | null = null;
   let page = 0;
 
@@ -186,24 +241,24 @@ export async function fetchExport(
       token,
       'fetch',
       log,
-      { signal }
+      { signal, onWait, retryDrops: page > 1 }
     );
-    if (page === 1) reportedTotal = data.count ?? 0;
-    for (const s of data.results ?? []) {
+    const results = resultsOf(data);
+    for (const s of results) {
       highlightCount += s.highlights?.length ?? 0;
       const prev = byBookId.get(s.user_book_id);
       if (prev) prev.highlights = [...(prev.highlights ?? []), ...(s.highlights ?? [])];
       else byBookId.set(s.user_book_id, s);
     }
-    onProgress?.(byBookId.size, highlightCount, reportedTotal);
-    log?.log('fetch', `Page ${page}: +${data.results?.length ?? 0} sources (total ${byBookId.size}).`);
-    cursor = data.nextPageCursor ?? null;
+    onProgress?.(byBookId.size, highlightCount);
+    log?.log('fetch', `Page ${page}: +${results.length} sources (total ${byBookId.size}).`);
+    cursor = nextCursor(data, cursor);
     if (!cursor) break;
   }
 
   const sources = [...byBookId.values()];
   log?.log('fetch', `Fetched ${sources.length} source(s), ${highlightCount} highlight(s).`);
-  return { sources, reportedTotal };
+  return { sources };
 }
 
 /** Result of the Reader sweep. `complete:false` = it stopped early; `docs` holds what was collected. */
@@ -229,21 +284,21 @@ const READER_SPLIT_MIN_CHILDREN = 100 * READER_DOC_CATEGORIES.length;
  * a full sweep of a large library takes a while. Reader lists every highlight and note as a Document
  * too, so since 2026-11-25 (review finding 10; REMINDERS.md R-009) three one-document requests first
  * count everything, highlights and notes: with many of those, the sweep goes category by category over
- * the top-level documents only — still a FULL sweep, never a stored cursor — and the totals must add up
- * (a category Reader adds later would otherwise read as "Not in Reader"). Best-effort: a failure logs,
+ * the top-level documents only — still a FULL sweep, never a stored cursor. As many documents must arrive as Reader counts, or the
+ * sweep isn't complete. Best-effort: a failure logs,
  * does NOT toast, and returns whatever was collected flagged `complete:false` (location is enrichment,
  * not core data) — the popup shows a warning and the plan leaves unmapped sources' locations untouched.
  * An abort (popup closed) is re-thrown so the whole preview stops. `pageDelayMs` exists for the tests.
  */
 export async function fetchReaderDocs(
   plugin: RNPlugin,
-  opts: { onProgress?: (count: number) => void; log?: SyncLog; signal?: AbortSignal; pageDelayMs?: number }
+  opts: FetchOpts<(count: number, of: number) => void> & { pageDelayMs?: number }
 ): Promise<ReaderFetchResult> {
-  const { onProgress, log, signal } = opts;
+  const { onProgress, onWait, log, signal } = opts;
   const pageDelayMs = opts.pageDelayMs ?? READER_PAGE_DELAY_MS;
   const docs = new Map<string, ReaderInfo>();
   log?.section('Fetch from Readwise Reader (v3 list)');
-  const token = (await plugin.settings.getSetting<string>(SETTINGS.apiKey))?.trim();
+  const token = await getToken(plugin);
   if (!token) {
     log?.log('fetch', 'Reader fetch skipped: no token set.');
     return { docs, complete: false, error: 'no token set' };
@@ -255,25 +310,38 @@ export async function fetchReaderDocs(
     requests += 1;
     return getJson<ReaderListPage>(plugin, `${V3_LIST}?${new URLSearchParams(params).toString()}`, token, 'fetch', log, {
       signal,
+      onWait,
       toast: false,
+      retryDrops: true,
     });
   };
+  /** Documents that Reader counted and did not send: what a short page leaves out, or one that moved in the list meanwhile. A COMPLETE sweep
+   *  without them would read them as "Not in Reader", which can put one into Incremental Everything's queue for good. (Or one that was
+   *  deleted before its page came: then nothing is missing, and nothing is lost by leaving locations alone for once.) */
+  let missing = 0;
+  /** How many documents the sweep will bring. */
+  let expected = 0;
   /** Page through one LIST query, adding every result to `docs`. Returns the query's reported `count`. */
   const sweep = async (label: string, filter: Record<string, string>): Promise<number> => {
     let cursor: string | null = null;
     let count = 0;
     let page = 0;
+    const arrived = new Set<string>();
     do {
       const data: ReaderListPage = await list({ ...filter, limit: '100', ...(cursor ? { pageCursor: cursor } : {}) });
+      const results = resultsOf(data);
       if (page === 0) count = data.count ?? 0;
       page += 1;
-      for (const d of data.results ?? []) {
-        if (d.id) docs.set(d.id, { location: d.location, url: d.url, sourceUrl: d.source_url });
+      for (const d of results) {
+        if (!d.id) continue;
+        docs.set(d.id, { location: d.location, url: d.url, sourceUrl: d.source_url });
+        arrived.add(d.id);
       }
-      onProgress?.(docs.size);
-      log?.log('fetch', `Reader ${label}page ${page}: +${data.results?.length ?? 0} docs (total ${docs.size}).`);
-      cursor = data.nextPageCursor ?? null;
+      onProgress?.(docs.size, expected);
+      log?.log('fetch', `Reader ${label}page ${page}: +${results.length} docs (total ${docs.size}).`);
+      cursor = nextCursor(data, cursor);
     } while (cursor);
+    missing += Math.max(0, count - arrived.size);
     return count;
   };
   try {
@@ -282,22 +350,23 @@ export async function fetchReaderDocs(
     const children = (await countOf({ category: 'highlight' })) + (await countOf({ category: 'note' }));
     if (children < READER_SPLIT_MIN_CHILDREN) {
       log?.log('fetch', `Reader holds ${total} document(s), ${children} of them highlights or notes: one plain sweep.`);
+      expected = total;
       await sweep('', {});
     } else {
       log?.log(
         'fetch',
         `Reader holds ${total} document(s), ${children} of them highlights or notes: sweeping the ${READER_DOC_CATEGORIES.length} document categories only.`
       );
+      expected = total - children;
       let swept = 0;
       for (const category of READER_DOC_CATEGORIES) swept += await sweep(`${category} `, { category });
-      // A category Reader adds later is missing from the map, and a COMPLETE sweep would read its
-      // documents as "Not in Reader" — so the totals must add up, or this run counts as incomplete.
-      const unknown = total - children - swept;
-      if (unknown > 0) {
-        const msg = `Reader reports ${unknown} document(s) outside the categories Remwise sweeps`;
-        log?.log('fetch', `${msg} — locations of unmapped sources are left unchanged this run.`);
-        return { docs, complete: false, error: msg };
-      }
+      // So must the totals add up: the documents of a category that Reader adds later would be missing too.
+      missing += Math.max(0, total - children - swept);
+    }
+    if (missing) {
+      const msg = `Reader has ${missing} document(s) that it did not send`;
+      log?.log('fetch', `${msg} — locations of unmapped sources are left unchanged this run.`);
+      return { docs, complete: false, error: msg };
     }
   } catch (err) {
     if (isAbortError(err)) throw err; // the popup closed — stop the whole preview, not just this sweep
@@ -313,13 +382,16 @@ export async function fetchReaderDocs(
   return { docs, complete: true };
 }
 
+/** A tag as it is compared: without regard to capitals, space around it, or how an accent is stored. */
+const tagKey = (tag: string): string => tag.normalize('NFC').trim().toLowerCase();
+
 /** Parse the comma-separated tag-filter setting into a trimmed, lowercased, de-duped list. */
 export function parseTagFilter(raw: string | undefined): string[] {
   return [
     ...new Set(
       (raw ?? '')
         .split(',')
-        .map((t) => t.trim().toLowerCase())
+        .map(tagKey)
         .filter(Boolean)
     ),
   ];
@@ -331,8 +403,7 @@ export function parseTagFilter(raw: string | undefined): string[] {
  */
 export function matchesTagFilter(highlight: ReadwiseHighlight, tagList: string[]): boolean {
   if (tagList.length === 0) return true;
-  const tags = (highlight.tags ?? []).map((t) => t.name.trim().toLowerCase());
-  return tags.some((t) => tagList.includes(t));
+  return (highlight.tags ?? []).some((t) => tagList.includes(tagKey(t.name)));
 }
 
 /**
@@ -342,8 +413,7 @@ export function matchesTagFilter(highlight: ReadwiseHighlight, tagList: string[]
  */
 export function sourceMatchesTagFilter(source: ReadwiseSource, tagList: string[]): boolean {
   if (tagList.length === 0) return false;
-  const tags = (source.book_tags ?? []).map((t) => t.name.trim().toLowerCase());
-  return tags.some((t) => tagList.includes(t));
+  return (source.book_tags ?? []).some((t) => tagList.includes(tagKey(t.name)));
 }
 
 /** Read the five per-category include booleans (default ON). Returns the set of included categories. */

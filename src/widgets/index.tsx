@@ -50,9 +50,9 @@ async function onActivate(plugin: ReactRNPlugin) {
     id: SETTINGS.applyColors,
     title: 'Apply highlight colors',
     description:
-      "When ON, each highlight's Readwise color (yellow/blue/pink/orange/green/purple) is applied as a " +
-      "RemNote highlight color. Pink becomes red, because plugins can't set pink. When OFF (the default), " +
-      'highlights come without colors.',
+      "When ON, each NEW highlight's Readwise color (yellow/blue/pink/orange/green/purple) is applied as a " +
+      "RemNote highlight color. Pink becomes red, because plugins can't set pink. Highlights already in RemNote " +
+      'are never edited, so they stay as they are. When OFF (the default), highlights come without colors.',
     defaultValue: false,
   });
 
@@ -134,7 +134,7 @@ async function onActivate(plugin: ReactRNPlugin) {
           propertyType: PropertyType.TEXT, propertyLocation: PropertyLocation.ONLY_DOCUMENT },
         { code: SOURCE_SLOTS.cover, name: 'Cover', onlyProgrammaticModifying: true,
           propertyType: PropertyType.TEXT, propertyLocation: PropertyLocation.ONLY_DOCUMENT },
-        // User-owned: created empty, never written by the plugin.
+        // User-owned: created empty, written only when a "- Supplement" document's tags move to its book.
         { code: SOURCE_SLOTS.tags, name: 'Tags',
           propertyType: PropertyType.MULTI_SELECT, propertyLocation: PropertyLocation.ONLY_DOCUMENT },
         // Hidden identity / bookkeeping.
@@ -165,10 +165,12 @@ async function onActivate(plugin: ReactRNPlugin) {
   // RemNote shows a powerup as a tag beside the rem. On this heading it says nothing, so hide it. With a
   // second tag RemNote writes "2 tags" instead, which this leaves alone, and so its list of them (looked at
   // 2026-12-24). If RemNote renames these classes, the tag merely shows again.
-  await plugin.app.registerCSS(
-    PAPER_POWERUP,
-    `[data-rem-tags~="${PAPER_POWERUP}"] .hierarchy-editor__tag-bar__tag:has(.rem-powerup-icon) { display: none; }`
-  );
+  await plugin.app
+    .registerCSS(
+      PAPER_POWERUP,
+      `[data-rem-tags~="${PAPER_POWERUP}"] .hierarchy-editor__tag-bar__tag:has(.rem-powerup-icon) { display: none; }`
+    )
+    .catch(() => undefined); // it is only for looks: the popup and the command below must come all the same
 
   // ── Sync popup + commands ──────────────────────────────────────────────────
   await plugin.app.registerWidget(SYNC_WIDGET, WidgetLocation.Popup, {

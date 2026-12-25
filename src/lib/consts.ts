@@ -128,7 +128,7 @@ export const SOURCE_SLOTS = {
   link: 'link',
   readwiseUrl: 'readwiseUrl',
   cover: 'cover',
-  // User-owned: created empty, never written/read/diffed by the plugin.
+  // User-owned: created empty, never compared. Only a merge writes it: the values on a "… - Supplement" document go over to its book.
   tags: 'tags',
   // Hidden, plugin-owned.
   /** The RAW url last written to the visible `link` slot. The visible slot holds a REFERENCE to a link
@@ -147,7 +147,7 @@ export const SOURCE_SLOTS = {
 /**
  * Source fields the re-sync may refresh (diffed by `diffSource`, written by `applyUpdate`). `name` is
  * the document TITLE (a `displayTitle`, reconciled via `setText` — not a slot); the rest are slots.
- * `tags` is user-owned and never touched.
+ * `tags` is user-owned (see SOURCE_SLOTS).
  *
  * `readwise` (the `readwiseUrl` slot) and `cover` are here ONLY so a CORRUPTED slot can be repaired —
  * they are still never value-diffed, because a link rem renders as a page title and an image element
@@ -254,6 +254,11 @@ export const PAPER_INCREMENTAL_MARK = 'incremental';
 /** Ledger entry for the page a heading was made on. Only there does it take in a further upload of its paper: moved to
  *  another paper's page, it keeps to its own (review by Duet, finding S-1, 2026-12-25). */
 export const paperPageMark = (pageId: string): string => `page:${pageId}`;
+
+/** In the plugin's synced storage, with the id of the source powerup's rem behind it (another in each knowledge base): all sources that have ever
+ *  been copied there, as [Readwise id, id of the document]. A document that the user deletes takes its ledger with it, so nothing else would tell
+ *  that its source isn't new. */
+export const SOURCES_HERE_KEY = 'sources-copied-here';
 
 /** Widget file name (matches src/widgets/readwise_sync.tsx). */
 export const SYNC_WIDGET = 'readwise_sync';

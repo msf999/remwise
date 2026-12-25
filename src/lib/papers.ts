@@ -34,6 +34,7 @@ import {
   findPowerup,
   type HighlightLook,
   isStructuralRem,
+  notRegistered,
   parseLedger,
   serializeLedger,
   sleepMs,
@@ -93,7 +94,7 @@ function pinsIn(rem: PluginRem): Record<string, string | undefined>[] {
 }
 /** Ledger entries for what is among `rems` already, by the 📌 links: any highlight, and the summary and notes of
  *  these sources. */
-const marksOn = (rems: PluginRem[], bookIds: number[]): Set<string> =>
+export const marksOn = (rems: PluginRem[], bookIds: number[]): Set<string> =>
   new Set(
     rems.flatMap(pinsIn).flatMap(({ highlight, book, label }) => {
       if (highlight) return [highlight];
@@ -202,9 +203,7 @@ export const noPapers = (): PapersPlan => ({
   paperLeftovers: 0,
 });
 
-export const PAPER_POWERUP_MISSING =
-  'Readwise Paper Highlights powerup is not registered — reload the plugin (toggle it off/on in Settings → ' +
-  'Plugins → Build) and try again.';
+export const PAPER_POWERUP_MISSING = notRegistered('Readwise Paper Highlights');
 
 /** Every heading that holds a paper's highlights, oldest first. Throws when that can't be told: unregistered,
  *  every hidden slot reads as empty, and all that was ever copied would be offered again. */

@@ -1,6 +1,6 @@
 /** Small rem, ledger and highlight helpers shared by the two engines: `sync.ts` (documents under
  *  `Readwise/Sources`) and `papers.ts` (Zotero papers' own pages). */
-import { PORTAL_TYPE, RemType, type PluginRem, type RNPlugin, type RichTextInterface } from '@remnote/plugin-sdk';
+import { RemType, type PluginRem, type RNPlugin, type RichTextInterface } from '@remnote/plugin-sdk';
 import { HIERARCHY } from './consts';
 import type { SyncLog } from './log';
 import { colorFormat, highlightLocationLabel } from './readwiseApi';
@@ -27,24 +27,22 @@ export function nameKey(s: string): string {
 }
 
 /**
- * RemNote's hidden References section: a SEARCH portal it stores INSIDE a document (`query:<the doc>`)
+ * RemNote's hidden References section: a search portal it stores INSIDE a document (`query:<the doc>`, or `query:#<the tag>`)
  * the first time a doc with backlinks is shown. It never renders as a bullet, but `getChildrenRem()`
  * returns it, so a fold used to MOVE it as if it were content — into the canonical lookup rem, or into a
  * main document's Supplements section (review finding, 2026-11-24; Remzot's `isSearchPortal`, its R-031).
- * A portal the USER made is a different portal type and stays content. Only portals pay a host call.
+ * A search portal that the USER made has the same type but asks for something else, and is content (seen in both libraries on
+ * 2026-12-25; until then it was taken for RemNote's, and deleted with the document that was folded).
  */
-async function isSearchPortal(rem: PluginRem): Promise<boolean> {
+export function isReferencesPortal(rem: PluginRem): boolean {
   if (rem.type !== RemType.PORTAL) return false;
-  try {
-    return (await rem.getPortalType()) === PORTAL_TYPE.SEARCH_PORTAL;
-  } catch {
-    return false;
-  }
+  const query = [...(rem.text ?? [])], about = query.pop();
+  return typeof about === 'object' && about.i === 'q' && about._id === rem.parent && ['query:', 'query:#'].includes(query.join(''));
 }
 
 /** True for RemNote's internal machinery rems (powerup defs, slots, property rems). Never content. */
 export async function isStructuralRem(rem: PluginRem): Promise<boolean> {
-  if (await isSearchPortal(rem)) return true;
+  if (isReferencesPortal(rem)) return true;
   const flags = await Promise.all([
     rem.isPowerup().catch(() => false),
     rem.isPowerupProperty().catch(() => false),
@@ -82,6 +80,10 @@ export async function findPowerup(plugin: RNPlugin, code: string): Promise<Plugi
   }
 }
 
+/** What to say when one of Remwise's own powerups is not there: every property would read as empty. */
+export const notRegistered = (name: string): string =>
+  `${name} powerup is not registered — switch Remwise off and on in RemNote's Settings → Plugins, then sync again.`;
+
 /** What this run knows about whether the user has finished a source. Mirrors the Location property:
  *  - `archived`  — in Reader's archive: done.
  *  - `reading`   — in Reader, anywhere else (inbox, later, shortlist, feed): not done yet.
@@ -94,28 +96,29 @@ export type DoneState = 'archived' | 'reading' | 'no-signal' | 'unknown';
 
 // ───────────────────────── Ledger ─────────────────────────
 
-/** Parse the synced-highlight-ids ledger. Missing/blank → empty Set (silently — a fresh doc has none);
- *  present-but-unparseable → empty Set PLUS a warning log line (never silently empties a corrupt
- *  ledger). Always WRITE with serializeLedger. */
+/** Parse a source's synced-highlight-ids ledger into a Set. Missing/blank → an empty one, silently (a new document has none yet). One that
+ *  isn't a list any more, because two devices' writes have run together, say, is picked apart: what can still be read in it counts, since
+ *  what is forgotten comes back as new if the user has deleted it. */
 export function parseLedger(raw: string, log?: SyncLog): Set<string> {
   const s = (raw ?? '').trim();
   if (!s) return new Set();
   try {
     const arr = JSON.parse(s);
     if (Array.isArray(arr)) return new Set(arr.map((x) => String(x)));
-    throw new Error('not an array');
   } catch {
-    log?.log('plan', 'WARNING: a source has an unreadable sync ledger — treating as empty; its highlights may be re-copied.');
-    return new Set();
+    /* below */
   }
+  const ids = new Set(Array.from(s.matchAll(/"([^"[\],\\]+)"/g), (found) => found[1]));
+  log?.log('plan', `WARNING: a damaged sync ledger: ${ids.size} entries could be read in it. What stands in the document counts as copied; what you deleted there may come back.`);
+  return ids;
 }
 
 export const serializeLedger = (ids: Set<string>): RichTextInterface => [JSON.stringify([...ids])];
 
 /** Checkpoint the ledger every N added highlights, so a failure late in a long row leaves at most N
- *  copied-but-unrecorded highlights (the one thing that can produce duplicates on the next run). A
+ *  copied-but-unrecorded highlights. The next sync knows those by their 📌, but one that the user deletes before then comes back. A
  *  checkpoint that fails STOPS the row (review finding 3, 2026-11-25): carrying on while checkpoints
- *  fail let that tail grow without bound — hundreds of highlights copied twice. */
+ *  fail let that tail grow without bound. */
 export const LEDGER_CHECKPOINT = 5;
 
 // ───────────────────────── Highlight bullets ─────────────────────────
@@ -171,18 +174,22 @@ export async function addHighlight(
   }
   const note = (h.note ?? '').trim();
 
+  // Moved into a document that is gone by now, a rem stays at the top level, without a word: every highlight that is left would end up there.
+  // (A paper's is made in the staging bullet, and its move to the page is checked.)
+  if (!asText && !(await plugin.rem.findOne(sourceDoc._id))) throw new Error('the document it belongs to is gone — press Refresh');
   const rem = await plugin.rem.createRem();
   if (!rem) throw new Error('createRem returned undefined for a highlight');
   try {
     // Explicit position: setParent PREPENDS by default, which would reverse Readwise's order.
     await rem.setParent(sourceDoc, position);
-    await rem.setText(rt);
     if (note) {
       const noteRem = await plugin.rem.createRem();
       if (!noteRem) throw new Error("createRem returned undefined for a highlight's note");
       await noteRem.setParent(rem);
       await noteRem.setText(asText ? asText(note) : [note]);
     }
+    // LAST: a highlight that stands there with its 📌 counts as copied, so its note has to be there by then.
+    await rem.setText(rt);
   } catch (err) {
     // Sanctioned delete #3 of 5 (see the Delete-scope design note): the per-bullet counterpart of
     // createSourceDoc's rollback. Best effort — if `setParent` was what failed, the rem is not yet under

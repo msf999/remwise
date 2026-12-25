@@ -15,8 +15,9 @@ import type { RichTextInterface, RNPlugin } from '@remnote/plugin-sdk';
 const DISPLAY =
   /\$\$(?!\s)(?<display>(?:(?!\n[^\S\n]*\n)(?:\\[^]|\$(?!\$)|[^\\$]))*?(?:\\[^]|[^\\$\s]))\$\$(?:[ \t]*(?<number>\([A-Za-z.]*\d[\w.'-]*\)(?:, \([A-Za-z.]*\d[\w.'-]*\))*)(?=[ \t]*(?:\n|$)))?/;
 /** `$…$` on one line. A space just inside a dollar sign means money, not an equation; so do two amounts
- *  ("$5-$10"). A digit after the closing sign is fine otherwise ("$\sim$10 nm", "$80 \%$[64]"). */
-const INLINE = /\$(?![\s$])(?!\d[^$\n\\^_{}=]*\$\d)(?<inline>(?:\\.|[^$\\\n])*?(?:\\.|[^$\\\s]))\$/;
+ *  ("$5-$10"). A digit after the closing sign is fine otherwise ("$\sim$10 nm", "$80 \%$[64]"). A bracket opened after
+ *  a space ("$5/kg ($\sim$10") belongs to the next equation; "$F[$ bulk $]$" does occur (review by Duet, S-3). */
+const INLINE = /\$(?![\s$])(?!\d[^$\n\\^_{}=]*\$\d)(?<inline>(?:\\.|(?!\s[([{]\$)[^$\\\n])*?(?:\\.|[^$\\\s]))\$/;
 /** A picture. One that is in the page itself comes as `data:…`, far too long for a bullet. */
 const PICTURE = /!\[(?<alt>[^[\]\n]*)\]\((?:data:[^)\s]*|(?<picture>https?:\/\/(?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"\n]*")?\)/;
 /** `[text](address)`, with one level of brackets in the text: "[[1]](https://…)". Any other `](` is prose, such as
@@ -32,6 +33,13 @@ type RichTextElement = RichTextInterface[number];
 /** Text that links to an address, as RemNote's converter makes it. (The SDK's type leaves `iUrl` out.) */
 export const link = (address: string, text: string): RichTextElement =>
   ({ i: 'm', iUrl: address, text }) as RichTextElement;
+
+/** Add a piece to a rich text. Text after text makes one piece. */
+function add(out: RichTextInterface, piece: RichTextElement): void {
+  const last = out[out.length - 1];
+  if (typeof piece === 'string' && typeof last === 'string') out[out.length - 1] = last + piece;
+  else if (piece !== '') out.push(piece);
+}
 
 /** An equation as RemNote's KaTeX should get it. It prints `\tag{1}` on top of the equation, so a number is
  *  set beside it instead. */
@@ -67,9 +75,7 @@ export function paperText(text: string): RichTextInterface {
       const rest = chunk.trimStart();
       if (chunk.slice(0, chunk.length - rest.length).includes('\n')) chunk = `\n${rest}`;
     }
-    if (!chunk) return;
-    if (typeof last === 'string') out[out.length - 1] = last + chunk;
-    else out.push(chunk);
+    add(out, chunk);
   };
 
   const pattern = new RegExp(NOT_PROSE, 'g');
@@ -114,29 +120,33 @@ export function paperText(text: string): RichTextInterface {
 // library 20 came out wrong. So it gets another character for each of these signs, and what it returns gets the signs back.
 
 const SIGNS = '[({):;=<>#$%&^!→←↔―';
-/** Stands for a sign. Unicode keeps these characters for a program's own use, so no text has them. */
-const hide = (sign: string): string =>
-  sign.length === 1 ? String.fromCharCode(0xfdd0 + SIGNS.indexOf(sign)) : sign;
+/** Stands for a sign. Unicode keeps these characters for a program's own use, so no text has them. Right before a "$" it brings another
+ *  sign along, for RemNote's equations: one can begin after a "(", as it can after "[" but not after a stand-in; none begins after a ","
+ *  ("$5" is money), and none ends in either. */
+const hide = (sign: string, at = 0, text = ''): string => {
+  if (sign.length !== 1) return sign;
+  const dollar = /^\$(\d?)/.exec(text.slice(at + 1, at + 3));
+  return String.fromCharCode(0xfdd0 + SIGNS.indexOf(sign)) + (dollar ? `\ufde3${dollar[1] ? ',' : '('}` : '');
+};
 const putBack = (hidden: string): string =>
-  hidden.replace(/[\ufdd0-\ufde2]/g, (c) => SIGNS[c.charCodeAt(0) - 0xfdd0]);
+  hidden.replace(/\ufde3[(,]/g, '').replace(/[\ufdd0-\ufde2]/g, (c) => SIGNS[c.charCodeAt(0) - 0xfdd0]);
 
 /** What RemNote would take for something of its own; of a pair, the first sign. The first two find what stays: a bare address, which
  *  would lead to the wrong place, and an escaped sign, which can begin an equation. Then → ← ↔ ― and "[", as codes, since a build leaves
- *  such characters in a pattern as they are, for each page to read in its own way. (Right before `$x$` a sign stays as well, or that would
- *  be no equation any more.) */
+ *  such characters in a pattern as they are, for each page to read in its own way. */
 const SIGN =
-  /\w*:?\/\/\S+|\\.|[\u2192\u2190\u2194\u2015[](?!\$\D)|:(?=[:<>-])|;(?=[;<>/-])|>(?=[:;>/{-])|<(?=[:;<>])|=(?=[=-])|\((?=\()|\)(?=\))|\{(?=[{(])|#(?=#[^\s#])/;
+  /\w*:?\/\/\S+|\\.|[\u2192\u2190\u2194\u2015[]|:(?=[:<>-])|;(?=[;<>/-])|>(?=[:;>/{-])|<(?=[:;<>])|=(?=[=-])|\((?=\()|\)(?=\))|\{(?=[{(])|#(?=#[^\s#])/;
 /** `[text](address)` and the sign right before it, with one level of brackets in both. Without a character that addresses have it is
- *  prose, such as the direction in "ScN[100](001)". */
+ *  prose, such as the direction in "ScN[100](001)" or the range in "[0](0.5)". */
 const LINKED =
-  /([!%&^]?)\[((?:[^[\]]|\[[^[\]]*\])*)\]\((?=[^()\s]*[/:#.])((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\)/;
+  /([!%&^]?)\[((?:[^[\]]|\[[^[\]]*\])*)\]\(\s*(?=[^()\s]*(?:[/:#]|\.[A-Za-z]))((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"\n]*")?\s*\)/;
 
 /** A text as the converter gets it. */
 const guarded = (text: string): string =>
   text.replace(
     new RegExp(`${LINKED.source}|${SIGN.source}`, 'g'),
-    (found: string, before: string, label: string | undefined, address: string) => {
-      if (label === undefined) return hide(found);
+    (found: string, before: string, label: string | undefined, address: string, at: number, whole: string) => {
+      if (label === undefined) return hide(found, at, whole);
       if (/!\[/.test(label)) return before + guarded(label); // a link around a picture: RemNote would show an address instead
       const isPicture = before === '!' && !/^\[.*\]$/.test(label); // "Yahoo![[1]](…)" is a footnote
       const shown = label.replace(new RegExp(SIGN, 'g'), hide);
@@ -144,11 +154,22 @@ const guarded = (text: string): string =>
     }
   );
 
-/** An ordinary highlight's text as rich text. Should RemNote still find a flashcard, a cloze or another rem in it, it is written like a
- *  paper's: without bold and italics, but as it reads. */
+/** An ordinary highlight's text as rich text. Should RemNote still find a flashcard, a cloze or another rem in it, or leave a link in its
+ *  Markdown (as it does with an equation in the link's text), it is written like a paper's: without bold and italics, but as it reads. */
 export async function markdownText(plugin: RNPlugin, text: string): Promise<RichTextInterface> {
   const converted = await plugin.richText.parseFromMarkdown(guarded(text));
   const rt: RichTextInterface = JSON.parse(putBack(JSON.stringify(converted))); // in texts, addresses and captions alike
-  const asItReads = rt.every((el) => typeof el === 'string' || ('mxi'.includes(el.i) && !('cId' in el)));
-  return asItReads ? rt : paperText(text);
+  const asItReads = rt.every((el) =>
+    typeof el === 'string' ? !/\]\(https?:/.test(el) : 'mxi'.includes(el.i) && !('cId' in el)
+  );
+  if (!asItReads) return paperText(text);
+  // Its link on a bare address takes what follows along: "(see https://a.org/b)" (review by Duet, finding S-4, 2026-12-25).
+  const out: RichTextInterface = [];
+  for (const el of rt) {
+    const bare = typeof el === 'object' && el.i === 'm' && 'qId' in el && /^https?:/.test(el.text) ? el.text : '';
+    const address = bare && trimAddress(bare);
+    add(out, address === bare ? el : link(address, address));
+    add(out, bare.slice(address.length));
+  }
+  return out;
 }

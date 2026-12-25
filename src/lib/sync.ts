@@ -271,7 +271,8 @@ export interface SyncPlan {
   papersHeldBack: { count: number; tags: string[] };
   /** Pieces an interrupted apply left under `Readwise/` (in `PAPER.staging`), meant for a paper's page. */
   paperLeftovers: number;
-  /** Why this plan has no paper rows although the run has papers: RemNote could not be read for them. */
+  /** Why this plan has no paper rows: RemNote could not be read for them. Also given when there seem to be no papers,
+   *  because one that only its heading knows for a paper is then offered as an ordinary document. */
   papersError?: string;
   /** The enrolment rule this plan was computed under (the popup words its hints from it). */
   incMode: IncrementalMode;
@@ -552,11 +553,20 @@ export interface LookupDuplicate {
   referenceCount: number;
 }
 
+/** Whether a lookup rem has something that a fold can't move over, so that deleting it would lose it: the back of a
+ *  card, a tag, another name (an alias), a source. The plugin makes them without any of these. */
+async function hasItsOwn(rem: PluginRem): Promise<boolean> {
+  const lists = await Promise.all([rem.getTagRems(), rem.getAliases(), rem.getSources()]);
+  return !!rem.backText?.length || lists.some((list) => list.length > 0);
+}
+
 /**
  * Find same-name duplicate lookup rems under `Readwise/{Categories,Authors,Locations,Dates}`. READ-ONLY
- * — it only reports what folding WOULD do (the oldest copy is kept). `rem.merge` is not used: it leaves
- * references dangling. The Dates tree is searched level by level under each KEPT copy (as Remzot folds
- * its Dates); a fold that brings two same-named months together is found by the next sync.
+ * — it only reports what folding WOULD do. The oldest copy is kept, unless a younger one has something of
+ * its own; copies that have are never offered for deletion (review by Duet, finding S-2, 2026-12-25).
+ * `rem.merge` is not used: it leaves references dangling. The Dates tree is searched level by level under
+ * each KEPT copy (as Remzot folds its Dates); a fold that brings two same-named months together is found by
+ * the next sync.
  */
 async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Promise<LookupDuplicate[]> {
   const out: LookupDuplicate[] = [];
@@ -573,26 +583,31 @@ async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Promise<Lo
     }
     for (const [name, rems] of groups) {
       rems.sort((a, b) => a.createdAt - b.createdAt);
-      for (let i = 1; i < rems.length; i++) {
-        const duplicate = rems[i];
+      const withOwn: PluginRem[] = [];
+      if (rems.length > 1) for (const rem of rems) if (await hasItsOwn(rem)) withOwn.push(rem);
+      const kept = withOwn[0] ?? rems[0];
+      if (withOwn.length > 1)
+        log?.log('plan', `Not offered for folding: ${withOwn.length} copies of "${name}" under ${docName} each have a back side, a tag or an alias.`);
+      for (const duplicate of rems) {
+        if (duplicate === kept || withOwn.includes(duplicate)) continue;
         out.push({
           id: `ld:${duplicate._id}`,
           docName,
           name: [...path, name].join('-'),
-          canonical: rems[0],
+          canonical: kept,
           duplicate,
           childCount: (await movableChildren(duplicate)).length,
           referenceCount: (await duplicate.remsReferencingThis()).length,
         });
       }
-      if (nested) await scan(rems[0], docName, [...path, name], true);
+      if (nested) await scan(kept, docName, [...path, name], true);
     }
   };
   for (const docName of [HIERARCHY.categories, HIERARCHY.authors, HIERARCHY.locations, HIERARCHY.dates]) {
     const doc = await plugin.rem.findByName([docName], root._id);
     if (doc) await scan(doc, docName, [], docName === HIERARCHY.dates);
   }
-  if (out.length) log?.log('plan', `Found ${out.length} duplicate lookup rem(s) that could be folded into the oldest copy.`);
+  if (out.length) log?.log('plan', `Found ${out.length} duplicate lookup rem(s) that could be folded into another copy.`);
   return out;
 }
 
@@ -610,8 +625,14 @@ async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate, log?:
   };
   const canonical = await asShown(dup.canonical);
   const duplicate = await asShown(dup.duplicate);
+  const isBare = async (): Promise<void> => {
+    if (await hasItsOwn(await asShown(duplicate)))
+      throw new Error('the copy to delete has a back side, a tag or an alias by now — press Refresh');
+  };
+  await isBare();
+  /** Also the last look before the delete, so its bullets come last: a note may have been typed there meanwhile. */
   const allMoved = async (): Promise<void> => {
-    await asShown(canonical);
+    await Promise.all([asShown(canonical), isBare()]);
     const left = (await movableChildren(duplicate)).length;
     if (left) throw new Error(`${left} bullet(s) are still under the duplicate, so it was not deleted`);
   };
@@ -640,7 +661,7 @@ async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate, log?:
   if (pointing) throw new Error(`${pointing} reference(s) or tag(s) still point to the duplicate, so it was not deleted`);
   await allMoved();
   await duplicate.remove();
-  log?.log('apply', `  folded duplicate "${dup.name}" under ${dup.docName} into the oldest copy.`);
+  log?.log('apply', `  folded duplicate "${dup.name}" under ${dup.docName} into the other copy.`);
 }
 
 /** Why a slot needs rewriting even though its VALUE compares equal (or isn't compared at all). */
@@ -2157,7 +2178,7 @@ export async function computeSyncPlan(
   } catch (err) {
     papersError = errMsg(err);
   }
-  if (papersError && papers.length) log?.log('plan', `ERROR: ${papers.length} Zotero paper(s) left out: ${papersError}`);
+  if (papersError) log?.log('plan', `ERROR: ${papers.length} Zotero paper(s) left out: ${papersError}`);
   const { papersInSync, papersToEnrol, ...paperRows } = papersPlan;
   const enrolling = new Set<PaperEntry>();
   for (const entry of papersToEnrol) {
@@ -2192,7 +2213,7 @@ export async function computeSyncPlan(
     toFoldLookupDuplicates,
     toMakeIncremental,
     ...paperRows,
-    papersError: papers.length ? papersError : undefined,
+    papersError,
     papersHeldBack,
     incMode: ctx.incMode,
     incMissed: ieMissing ? missed.size : undefined,

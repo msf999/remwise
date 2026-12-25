@@ -241,7 +241,7 @@ export const PAPER_SLOTS = {
    *  name, is how a paper is found again: a citekey can change, and a paper uploaded twice is two sources. */
   bookIds: 'bookIds',
   /** The ledger, as on a source doc: a JSON array of what was copied: highlight ids, plus
-   *  `PAPER_SUMMARY_MARK` and one `paperNoteMark` per source. */
+   *  `PAPER_SUMMARY_MARK` and one `paperNoteMark` per source. The other marks below are in it too. */
   syncedHighlightIds: 'syncedHighlightIds',
 } as const;
 /** Ledger entry for the paper's summary. Copied once per PAGE: a second upload brings its own summary. */
@@ -251,6 +251,9 @@ export const paperNoteMark = (bookId: number): string => `note:${bookId}`;
 /** Ledger entry for "this heading was made Incremental". Done once: one that is taken out of Incremental
  *  Everything later is not put back. */
 export const PAPER_INCREMENTAL_MARK = 'incremental';
+/** Ledger entry for the page a heading was made on. Only there does it take in a further upload of its paper: moved to
+ *  another paper's page, it keeps to its own (review by Duet, finding S-1, 2026-12-25). */
+export const paperPageMark = (pageId: string): string => `page:${pageId}`;
 
 /** Widget file name (matches src/widgets/readwise_sync.tsx). */
 export const SYNC_WIDGET = 'readwise_sync';

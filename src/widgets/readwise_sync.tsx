@@ -389,9 +389,11 @@ export const ReadwiseSync = () => {
               ? tagList.length
                 ? `No highlight in the included categories carries the tag${tagList.length > 1 ? 's' : ''} ${tagList.join(', ')}${excluded} — try another tag, clear the filter to copy everything, or check the category settings.`
                 : `Readwise returned ${p.fetchedSources} sources, but none has highlights in the included categories${excluded}.`
-              : waiting
-                ? `Nothing to apply now.${waiting}`
-                : 'Everything is already in sync.'
+              : p.papersError
+                ? 'Nothing to apply now, but the Zotero papers could not be checked.'
+                : waiting
+                  ? `Nothing to apply now.${waiting}`
+                  : 'Everything is already in sync.'
       );
     } catch (err) {
       if (isAbortError(err) || ac.signal.aborted) {
@@ -875,7 +877,7 @@ export const ReadwiseSync = () => {
                   <span>
                     <b>{d.name}</b> <span style={{ color: '#6b7280' }}>in {d.docName}</span>
                     <span style={{ color: '#6b7280' }}>
-                      {' '}· a duplicate copy is merged into the oldest one
+                      {' '}· a duplicate copy is merged into the other one
                       {d.childCount ? `, moving ${d.childCount} child rem${d.childCount === 1 ? '' : 's'}` : ''}
                       {d.referenceCount
                         ? ` and re-pointing ${d.referenceCount} reference${d.referenceCount === 1 ? '' : 's'}`

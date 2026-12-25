@@ -19,9 +19,10 @@ as properties, with its highlights as bullets beneath it.
 > matching highlights and keeps each source's own metadata in step. Readwise-side highlight edits and
 > deletes do **not** propagate, and nothing of yours in Remnote is ever removed. The only deletions are
 > Remwise's own: housekeeping you can untick in the preview (an emptied supplement document once its
-> highlights have moved into the book, or a duplicate Author / Category / Location / Date entry), and its own
-> half-finished work when a write fails (a document it was still creating, or a highlight bullet it had
-> only half written). It can delete only under `Readwise/`, never on a Zotero paper's page.
+> highlights have moved into the book, or one of two Author / Category / Location / Date entries with the same
+> name, never one that you gave a back side, a tag or an alias), and its own half-finished work when a write
+> fails (a document it was still creating, or a highlight bullet it had only half written). It can delete only
+> under `Readwise/`, never on a Zotero paper's page.
 
 > [!WARNING]
 > **Vibe-coded — experimental.** Remwise was built largely by prompting an AI assistant, with light
@@ -80,13 +81,17 @@ the one [Remzot](https://github.com/msf999/remzot) makes under `Zotero/Items`, a
   equation's number beside it, and links stay links. Stars, underscores and brackets stay what they are.
 - **The page must be there already**, named exactly like the citekey and directly under `Zotero/Items`.
   Until it is, the preview lists the paper as waiting, and every sync looks again. Remwise never makes the
-  page itself.
+  page itself. It goes by the citekey alone: should a paper's citekey change before its first highlights are
+  copied, and another paper have the old one by then, they would go to that paper's page. So the preview shows
+  the paper's title beside the name of the page; untick a row where they don't match.
 - **It remembers what it copied**, on the heading: after the citekey changes, after a second upload of the
-  same paper, and when you rename or move the heading. A bullet you delete stays deleted. If you delete the
+  same paper, and when you rename or move the heading. (On another paper's page it still keeps to its own paper,
+  and that page's paper gets a heading of its own.) A bullet you delete stays deleted. If you delete the
   heading as well, the next sync offers those highlights again, except the ones whose 📌 link is still on the
   page.
-- **It writes only where the preview said.** If the page or the heading has been moved, renamed or deleted
-  since, that paper's row fails and nothing is written: press **Refresh**.
+- **It writes only where the preview said.** If the heading has been moved or deleted since, or, for a paper
+  that has none yet, the page has been moved, renamed or deleted, that paper's row fails and nothing is written:
+  press **Refresh**.
 - **An interrupted sync leaves nothing half-written on the page.** If you close Remnote in the middle, the
   unfinished part stays under `Readwise/`, in a bullet named **Unfinished copy (safe to delete)**, and the
   next sync offers it again from the start.

@@ -23,6 +23,7 @@ import {
   PAPER_SLOTS,
   PAPER_SUMMARY_MARK,
   paperNoteMark,
+  paperPageMark,
 } from './consts';
 import type { SyncLog } from './log';
 import {
@@ -117,6 +118,10 @@ async function readIds(heading: PluginRem, slot: string, log?: SyncLog): Promise
 const readAll = async (headings: PluginRem[], slot: string, log?: SyncLog): Promise<Set<string>> =>
   new Set((await Promise.all(headings.map((h) => readIds(h, slot, log)))).flatMap((ids) => [...ids]));
 
+/** Whether a tagged heading was made on this page, or moved here with another paper's highlights. */
+const isMadeOn = async (heading: PluginRem, page: PluginRem, log?: SyncLog): Promise<boolean> =>
+  (await readIds(heading, PAPER_SLOTS.syncedHighlightIds, log)).has(paperPageMark(page._id));
+
 // ───────────────────────── Plan ─────────────────────────
 
 /** A paper as the sync hands it over: its source, its citekey, and the highlights the tag filter lets through. */
@@ -161,6 +166,9 @@ export interface PaperEntry {
   highlights: ReadwiseHighlight[];
   /** Ledger entries for what is on the page already although the heading's own ledger lacks them. */
   found: string[];
+  /** The ids of all tagged headings there were when the preview was made, and of those that the apply has made since. One
+   *  set for all entries. */
+  known: Set<string>;
   /** The heading this row makes is made Incremental too. (For one that is there already: `papersToEnrol`.) */
   makeIncremental: boolean;
 }
@@ -248,14 +256,21 @@ export async function planPapers(
   const staging = (await readwise?.getChildrenRem())?.find(isStaging);
   plan.paperLeftovers = (await staging?.getChildrenRem())?.length ?? 0;
 
+  const known = new Set(headings.map((h) => h.rem._id));
   const headingsOfBook = new Map<string, PluginRem[]>();
-  const headingOfPage = new Map<string, PluginRem>(); // the oldest one DIRECTLY on it: deeper down is another page's
+  const headingsOfPage = new Map<string, PluginRem[]>(); // DIRECTLY on it: deeper down is another page's
+  const addTo = (map: Map<string, PluginRem[]>, key: string, rem: PluginRem): void =>
+    void map.set(key, [...(map.get(key) ?? []), rem]);
   for (const { rem, bookIds } of headings) {
-    const page = pages.get(rem.parent ?? '');
-    if (page && !headingOfPage.has(page._id)) headingOfPage.set(page._id, rem);
-    if (!page && isStaging(await rem.getParentRem())) continue; // a leftover: its paper starts afresh
-    for (const id of bookIds) headingsOfBook.set(id, [...(headingsOfBook.get(id) ?? []), rem]);
+    if (pages.has(rem.parent ?? '')) addTo(headingsOfPage, rem.parent as string, rem);
+    else if (isStaging(await rem.getParentRem())) continue; // a leftover: its paper starts afresh
+    for (const id of bookIds) addTo(headingsOfBook, id, rem);
   }
+  /** The heading that a further upload of a page's paper goes under: the oldest that was made there. */
+  const madeOn = async (page: PluginRem): Promise<PluginRem | undefined> => {
+    for (const rem of headingsOfPage.get(page._id) ?? []) if (await isMadeOn(rem, page, log)) return rem;
+    return undefined;
+  };
 
   // Which heading each paper belongs to. The headings' memory comes first, the page's name second: the page is
   // renamed when the citekey changes, while the link in Reader keeps the old one.
@@ -264,7 +279,7 @@ export async function planPapers(
     const { source, citekey, eligible } = paper;
     const [own] = headingsOfBook.get(String(source.user_book_id)) ?? [];
     const page = own ? undefined : pageByName.get(citekey.normalize('NFC').trim());
-    const heading = own ?? (page && headingOfPage.get(page._id));
+    const heading = own ?? (page && (await madeOn(page)));
     const home = heading ?? page;
     if (!home) {
       const title = (source.title ?? '').trim();
@@ -293,6 +308,7 @@ export async function planPapers(
       notes: [],
       highlights: [],
       found: [],
+      known,
       makeIncremental: false,
     };
     const ledger = await readAll(entry.headings, PAPER_SLOTS.syncedHighlightIds, log);
@@ -427,6 +443,8 @@ async function withStaging<T>(plugin: RNPlugin, build: (staging: PluginRem) => P
   }
 }
 
+const CHANGED = 'its page or heading has changed since the preview — press Refresh';
+
 /** Copy the ticked parts of one row to the paper's page. Throws when nothing could be written. `failed` counts
  *  single highlights (or a summary, or a note) that could not be, which the next sync offers again;
  *  `remembered` is false when the heading's memory could not be written (the 📌 links on the page stand in).
@@ -450,21 +468,37 @@ export async function applyPaper(
   const asShown =
     home?.parent === entry.home.parent &&
     (entry.headings.length ? headings[0]?._id === home._id : exactName(home) === exactName(entry.home));
-  if (!home || !asShown) throw new Error('its page or heading has changed since the preview — press Refresh');
+  if (!home || !asShown) throw new Error(CHANGED);
 
   // No heading in the preview: perhaps there is one by now, or an untagged one of that name, which is taken over.
+  // One that came here from another paper's page is neither.
+  const guests = new Set<string>();
   if (page && !headings.length) {
-    const named = (await page.getChildrenRem()).filter(isHeading).sort(oldestFirst);
-    for (const rem of named) if (await rem.hasPowerup(PAPER_POWERUP)) headings.push(rem);
-    if (named.length && !headings.length) {
-      log?.log('apply', `  ${entry.name}: using the "${PAPER.heading}" heading that is on the page already.`);
-      headings.push(named[0]);
+    const untagged: PluginRem[] = [];
+    for (const rem of (await page.getChildrenRem()).filter(isHeading).sort(oldestFirst)) {
+      if (!(await rem.hasPowerup(PAPER_POWERUP))) untagged.push(rem);
+      else if (await isMadeOn(rem, page, log)) headings.push(rem);
+      else guests.add(rem._id);
+    }
+    if (!headings.length) {
+      // Another window may have copied the paper since, and its heading been moved off the page, or renamed.
+      const tagged = await (await findPowerup(plugin, PAPER_POWERUP))?.taggedRem();
+      for (const rem of tagged ?? []) {
+        if (entry.known.has(rem._id)) continue;
+        const theirs = await readIds(rem, PAPER_SLOTS.bookIds, log);
+        if (entry.bookIds.some((id) => theirs.has(String(id)))) throw new Error(CHANGED);
+      }
+      if (untagged.length) {
+        log?.log('apply', `  ${entry.name}: using the "${PAPER.heading}" heading that is on the page already.`);
+        headings.push(untagged[0]);
+      }
     }
   }
   const [heading] = headings;
-  const known = heading ? await readIds(heading, PAPER_SLOTS.bookIds, log) : new Set<string>();
-  const bookIds = new Set([...known, ...entry.bookIds.map(String)]);
+  const remembered = heading ? await readIds(heading, PAPER_SLOTS.bookIds, log) : new Set<string>();
+  const bookIds = new Set([...remembered, ...entry.bookIds.map(String)]);
   const ledger = await readAll(headings, PAPER_SLOTS.syncedHighlightIds, log);
+  if (page && !entry.headings.length) ledger.add(paperPageMark(page._id));
   const onPage = marksOn(await (page ?? home).getDescendants(), entry.bookIds);
 
   /** One bullet to write. */
@@ -495,24 +529,40 @@ export async function applyPaper(
 
   let added = 0;
   let failed = 0;
-  const attempt = async (bullet: Bullet, write: () => Promise<boolean>): Promise<void> => {
+  /** Whether the bullet is there now. */
+  const attempt = async (bullet: Bullet, write: () => Promise<boolean>): Promise<boolean> => {
     try {
       if (await write()) added += 1;
       ledger.add(bullet.mark);
+      return true;
     } catch (err) {
       failed += 1;
       log?.log('apply', `  ${bullet.label ?? 'highlight'} ${bullet.mark} failed (will retry next run): ${errMsg(err)}`);
+      return false;
+    } finally {
+      await yieldToHost();
     }
-    await yieldToHost();
   };
 
   if (heading) {
     // Its sources first, so that whatever lands under it is under a heading that knows whose it is.
-    if (bookIds.size > known.size) await remember(heading, bookIds, ledger);
+    if (bookIds.size > remembered.size) await remember(heading, bookIds, ledger);
+    /** After every bullet: one that a closed tab left here unrecorded would come back once mo had deleted it. */
+    let recorded = false;
+    const record = async (): Promise<void> => {
+      try {
+        for (const mark of await readIds(heading, PAPER_SLOTS.syncedHighlightIds, log)) ledger.add(mark);
+        await writeIds(heading, PAPER_SLOTS.syncedHighlightIds, ledger);
+        recorded = true;
+      } catch (err) {
+        recorded = false;
+        log?.log('apply', `  ${entry.name}: what was copied could not be recorded (the next sync knows it by its links): ${errMsg(err)}`);
+      }
+    };
     if (todo.length)
       await withStaging(plugin, async (staging) => {
-        for (const bullet of todo)
-          await attempt(bullet, async () => {
+        for (const bullet of todo) {
+          const isThere = await attempt(bullet, async () => {
             const rem = await bullet.make(staging, 0);
             try {
               // Read for each bullet: another window may be writing here too, or the user moving things about.
@@ -530,15 +580,11 @@ export async function applyPaper(
               throw err;
             }
           });
+          if (isThere) await record();
+        }
       });
-    try {
-      for (const mark of await readIds(heading, PAPER_SLOTS.syncedHighlightIds, log)) ledger.add(mark);
-      await remember(heading, bookIds, ledger);
-      return { added, failed, remembered: true, heading };
-    } catch (err) {
-      log?.log('apply', `  ${entry.name}: what was copied could not be recorded (the next sync knows it by its links): ${errMsg(err)}`);
-      return { added, failed, remembered: false, heading };
-    }
+    if (!recorded) await record();
+    return { added, failed, remembered: recorded, heading };
   }
 
   if (!todo.length) return { added, failed, remembered: true };
@@ -567,8 +613,10 @@ export async function applyPaper(
       }
       await remember(fresh, bookIds, ledger);
       const there = await home.getChildrenRem();
-      if (there.some(isHeading)) throw new Error('another window has just added the heading — press Refresh');
+      if (there.some((rem) => isHeading(rem) && !guests.has(rem._id)))
+        throw new Error('another window has just added the heading — press Refresh');
       await moveTo(plugin, fresh, home, there.length); // the very end of the page, below everything there
+      entry.known.add(fresh._id); // the rows after this one needn't look at it
       return { added, failed, remembered: true, heading: fresh };
     } catch (err) {
       await discard([...made, fresh]);

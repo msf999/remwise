@@ -58,7 +58,7 @@ as properties, with its highlights as bullets beneath it.
   signs.
 - **What you delete stays deleted, and what you move stays yours.** A highlight that stands anywhere in its
   document, by its 📌, isn't copied again. If you delete a source's whole document, the preview lists that
-  source, but unticked: tick it to start over. (Remwise remembers its documents since version 0.8.0. A source whose
+  source, but unticked: tick it to start over. (Remwise remembers its documents since version 0.8.1. A source whose
   document you deleted before your first sync with that is still offered as new: let it be made once more, and
   delete it again.) If you move its highlights into another document first (two editions of a book, say), nothing is
   listed.

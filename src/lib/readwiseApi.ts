@@ -334,7 +334,7 @@ export async function fetchReaderDocs(
       page += 1;
       for (const d of results) {
         if (!d.id) continue;
-        docs.set(d.id, { location: d.location, url: d.url, sourceUrl: d.source_url });
+        docs.set(d.id, { location: d.location, url: d.url, sourceUrl: d.source_url, summary: d.summary });
         arrived.add(d.id);
       }
       onProgress?.(docs.size, expected);

@@ -52,7 +52,8 @@ as properties, with its highlights as bullets beneath it.
 - **Highlights as bullets.** Each highlight is a plain bullet: the text (with its **Readwise color**
   applied as a Remnote highlight, if you turn that setting on), a trailing **📌 pin** linking back to
   the highlight on Readwise, and a **note child bullet** when the highlight has a note. A source's
-  summary / document note is written into the body once, on creation.
+  summary (as Reader has it, if the source is there) and document note are written into the body once,
+  on creation.
 - **Text that reads as it does in Readwise.** Bold, italics, code, equations, links and pictures come along, and
   signs that Remnote would turn into a flashcard or a reference to another Rem (`::`, `→`, `[[…]]`) stay plain
   signs.
@@ -85,7 +86,8 @@ the one [Remzot](https://github.com/msf999/remzot) makes under `Zotero/Items`, a
 - **Under a heading of their own.** Remwise adds a **Readwise Highlights** heading at the end of the page
   (or uses the one that is there). Under it go the paper's summary and your note on the whole document, once
   each, and then the highlights, with your note on each as a child bullet. Each ends in a 📌 link to
-  Readwise. A paper without highlights gets nothing, and nothing else on the page is changed.
+  Readwise. The summary is the one the paper has in Reader, whoever wrote it, and it may come later than the
+  highlights. A paper without highlights gets nothing, and nothing else on the page is changed.
 - **The text comes as it is in Reader.** Equations written as `$…$` or `$$…$$` become Remnote LaTeX, with an
   equation's number beside it, and links stay links. Stars, underscores and brackets stay what they are.
 - **The page must be there already**, named exactly like the citekey and directly under `Zotero/Items`.

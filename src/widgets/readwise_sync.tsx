@@ -345,10 +345,11 @@ export const ReadwiseSync = () => {
                 ' To enrol them, enable Incremental Everything, then press Refresh before applying.'
             : "Incremental Everything isn't running, so nothing will be made Incremental."
         );
-      if (p.papersHeldBack.count) {
-        const { count, tags: carried } = p.papersHeldBack;
+      if (p.papersHeldBack.titles.length) {
+        const { titles, tags: carried } = p.papersHeldBack;
         warnings.push(
-          `${count} Zotero paper(s) have highlights that your tag filter leaves out. To copy them to the papers' pages, ` +
+          `${titles.length} Zotero paper(s) have highlights that your tag filter leaves out ` +
+            `(${titles.slice(0, 3).map((t) => `“${t}”`).join(', ')}${titles.length > 3 ? ', …' : ''}). To copy them to the papers' pages, ` +
             (carried.length
               ? `add ${carried.slice(0, 3).map((t) => `“${t}”`).join(' or ')} to the tag filter in the plugin settings`
               : 'give the papers one of the filter’s tags in Readwise') +

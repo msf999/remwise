@@ -292,8 +292,8 @@ export interface SyncPlan {
   papersWaiting: WaitingPaper[];
   /** RemNote found no `Zotero/Items` at all, which is why they wait. */
   paperItemsMissing: boolean;
-  /** Zotero papers whose highlights the tag filter leaves out, and the tags they all carry. */
-  papersHeldBack: { count: number; tags: string[] };
+  /** Zotero papers whose highlights the tag filter leaves out: their titles, and the tags they all carry. */
+  papersHeldBack: { titles: string[]; tags: string[] };
   /** Pieces an interrupted apply left under `Readwise/` (in `PAPER.staging`), meant for a paper's page. */
   paperLeftovers: number;
   /** Why this plan has no paper rows: RemNote could not be read for them. Also given when there seem to be no papers,
@@ -1094,6 +1094,12 @@ function desiredLocation(source: ReadwiseSource, ctx: SyncContext): { label: str
 const linkOf = (source: ReadwiseSource, ctx: SyncContext): string =>
   (source.source_url ?? '').trim() || (readerInfoOf(source, ctx)?.sourceUrl ?? '').trim();
 
+/** The source's summary: the one in Reader, else the export's. The export has only what came with the page or what Reader had made by itself
+ *  by the first highlight: often nothing, and never a summary that the user has asked for, written or corrected. (Of 410 sources compared on
+ *  2026-12-30, 45 had one only in Reader, 9 a different one there, and none had one only in the export.) */
+const summaryOf = (source: ReadwiseSource, ctx: SyncContext): string =>
+  (readerInfoOf(source, ctx)?.summary ?? '').trim() || (source.summary ?? '').trim();
+
 /** The two Readwise URLs for the source (classic + Reader), in order, blanks dropped. */
 const readwiseUrlsOf = (source: ReadwiseSource, ctx: SyncContext): string[] =>
   [source.readwise_url, readerInfoOf(source, ctx)?.url].map((u) => (u ?? '').trim()).filter(Boolean);
@@ -1838,7 +1844,7 @@ export async function computeSyncPlan(
   const existingTouched: { es: ExistingSource; source: ReadwiseSource; eligible: ReadwiseHighlight[] }[] = [];
   const supplementals: { source: ReadwiseSource; eligible: ReadwiseHighlight[] }[] = [];
   const papers: PaperSource[] = [];
-  const papersHeldBack = { count: 0, tags: [] as string[] };
+  const papersHeldBack = { titles: [] as string[], tags: [] as string[] };
   // What goes wrong with the papers must not stop the ordinary sources: this plan then has no paper rows.
   let papersError: string | undefined;
   let paperHeadings: PaperHeading[] = [];
@@ -1875,12 +1881,12 @@ export async function computeSyncPlan(
       (paperBookIds.has(String(s.user_book_id)) ? '' : undefined);
     if (citekey !== undefined) {
       const state = ctx.incMode === 'off' ? undefined : doneStateOf(s.external_id, ctx);
-      if (eligible.length) papers.push({ source: s, citekey, eligible, state });
+      if (eligible.length) papers.push({ source: s, citekey, eligible, state, summary: summaryOf(s, ctx) });
       else if ((s.highlights ?? []).some((h) => !h.is_deleted)) {
         // The tags all of them carry, for the popup's suggestion. The filter ignores case and splits at commas.
         const tags = (s.book_tags ?? []).map((t) => t.name.trim().toLowerCase()).filter((t) => t && !t.includes(','));
-        papersHeldBack.tags = papersHeldBack.count ? papersHeldBack.tags.filter((t) => tags.includes(t)) : tags;
-        papersHeldBack.count += 1;
+        papersHeldBack.tags = papersHeldBack.titles.length ? papersHeldBack.tags.filter((t) => tags.includes(t)) : tags;
+        papersHeldBack.titles.push(baseTitleOf(s));
       }
       continue;
     }
@@ -1899,6 +1905,7 @@ export async function computeSyncPlan(
   }
 
   log?.log('plan', `${matchingHighlights} highlight(s) match the tag filter; ${excludedByCategory} source(s) left out by the category settings.`);
+  if (papersHeldBack.titles.length) log?.log('plan', `Papers that the tag filter leaves out: ${papersHeldBack.titles.join(' | ')}`);
 
   // What Readwise says about each existing doc THIS run — fresher than its stored slots, and what the
   // naming + the supplement join must both use, or a renamed source stops matching.
@@ -2399,7 +2406,7 @@ async function createSourceDoc(
     // document: those bullets would be reparented into the main document's Supplements section by the merge, masquerading as
     // highlights next to the real summary.
     if (!entry.isSupplementDoc) {
-      const body = [s.summary, s.document_note].map((text) => (text ?? '').trim()).filter(Boolean);
+      const body = [summaryOf(s, ctx), (s.document_note ?? '').trim()].filter(Boolean);
       for (const [i, text] of body.entries()) await appendBodyBullet(plugin, rem, text, i);
     }
     if (ledger.size) await writeLedger(rem, ledger, log); // what the user has moved to another document counts as copied from the start

@@ -61,6 +61,8 @@ export interface ReaderDoc {
   /** One of: new | later | shortlist | archive | feed. */
   location?: string | null;
   category?: string | null;
+  /** '' when it has none. */
+  summary?: string | null;
 }
 
 /** One page of the Reader (v3) `/list/` endpoint. */
@@ -75,4 +77,5 @@ export interface ReaderInfo {
   location?: string | null;
   url?: string | null;
   sourceUrl?: string | null;
+  summary?: string | null;
 }

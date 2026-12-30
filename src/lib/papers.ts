@@ -131,6 +131,8 @@ export interface PaperSource {
   /** '' when its link has none any more, and only a heading still knows it for a paper. */
   citekey: string;
   eligible: ReadwiseHighlight[];
+  /** '' when it has none. */
+  summary: string;
   /** Whether it is archived in Reader. Left out when this run makes nothing Incremental. */
   state?: DoneState;
 }
@@ -322,9 +324,8 @@ export async function planPapers(
       entry.found.push(mark);
       return true;
     };
-    for (const { source, eligible } of sources) {
+    for (const { source, eligible, summary } of sources) {
       const bookId = source.user_book_id;
-      const summary = (source.summary ?? '').trim();
       const note = (source.document_note ?? '').trim();
       if (summary && !entry.summary && !(await isCopied(PAPER_SUMMARY_MARK))) entry.summary = { bookId, text: summary };
       if (note && !(await isCopied(paperNoteMark(bookId)))) entry.notes.push({ bookId, text: note });

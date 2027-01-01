@@ -11,8 +11,11 @@ Information/
 # Machine-local Claude Code settings (permissions etc.) — not shared.
 .claude/
 
-# Project notes — kept out of git: the dev guide (essentials), the dated work log, the open reminders.
+# Project notes — kept out of git: the dev guide, the log, the reminders, the manual, reviews, messages.
 CLAUDE.md
+/agent-notes/
+/INBOX.md
+# … and their places until 2027-01-01
 LOG.md
 REMINDERS.md
 
